@@ -96,7 +96,9 @@ services:
       ForagentDreams__Enabled: "true"
       # Optional Bluesky credential. Flat id (no slashes) because env-var keys
       # use __ to separate config segments. Callers see the id in the
-      # foragent://credentials resource, never the values. Leave unset to disable.
+      # foragent://credentials resource, never the values. Leave the
+      # FORAGENT_BLUESKY_* variables unset to disable: an entry with only empty
+      # values is treated as not configured, so it isn't listed or resolvable.
       Credentials__bluesky-rocky__Kind: username-password
       Credentials__bluesky-rocky__Values__identifier: ${FORAGENT_BLUESKY_IDENTIFIER:-}
       Credentials__bluesky-rocky__Values__password: ${FORAGENT_BLUESKY_APP_PASSWORD:-}
@@ -119,9 +121,20 @@ services:
           [ -f "$$src" ] && [ ! -s "$$dst" ] && cp "$$src" "$$dst"
         done
         cp /seed/agent-name.md /data/agent/agent-name.md
-        # Register Foragent as an MCP server. Only on first boot, so servers
-        # added through RockBot's own MCP management survive restarts.
-        [ ! -s /data/agent/mcp.json ] && cp /seed/mcp.json /data/agent/mcp.json
+        # Register Foragent as an MCP server. Seed mcp.json when it is missing
+        # or holds no servers at all — including the {"mcpServers":{}}
+        # placeholder the pre-MCP harness wrote. A file that already lists
+        # servers (added through RockBot's own MCP management) is never
+        # overwritten; if it lacks Foragent, say how to add it.
+        mcp=/data/agent/mcp.json
+        if [ ! -s "$$mcp" ] || ! grep -Eq '"(url|command)"' "$$mcp"; then
+          cp /seed/mcp.json "$$mcp"
+          echo "Seeded $$mcp with the Foragent MCP server."
+        elif ! grep -q '"foragent"' "$$mcp"; then
+          echo "WARNING: $$mcp lists other MCP servers but not Foragent. Add the"
+          echo "  \"foragent\" entry from deploy/rockbot-seed/mcp.json to it, or run"
+          echo "  'docker compose down -v' to reseed the RockBot volume from scratch."
+        fi
         for model_dir in /app/model-behaviors/*/; do
           [ -d "$$model_dir" ] || continue
           model_name=$$(basename "$$model_dir")

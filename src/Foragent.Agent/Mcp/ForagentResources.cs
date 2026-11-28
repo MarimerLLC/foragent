@@ -35,7 +35,7 @@ internal sealed class ForagentResources(ICredentialCatalog credentials, ISkillSt
         var list = await credentials.ListAsync(cancellationToken);
         return JsonSerializer.Serialize(
             new CredentialCatalogDocument([.. list.Select(c => new CredentialCatalogEntry(c.Id, c.Kind))]),
-            ForagentTools.ResultJsonOptions);
+            ForagentTools.ToolJsonOptions);
     }
 
     [McpServerResource(UriTemplate = SkillsUri, Name = "skills", Title = "Site skills", MimeType = "application/json")]
@@ -55,7 +55,7 @@ internal sealed class ForagentResources(ICredentialCatalog credentials, ISkillSt
                 s.Manifest?.Any(r => r.Filename == SchemaFile) == true,
                 $"foragent://skills/{s.Name}"))
             .ToList();
-        return JsonSerializer.Serialize(new SkillCatalogDocument(entries), ForagentTools.ResultJsonOptions);
+        return JsonSerializer.Serialize(new SkillCatalogDocument(entries), ForagentTools.ToolJsonOptions);
     }
 
     [McpServerResource(UriTemplate = SkillUriTemplate, Name = "skill", Title = "Site skill", MimeType = "text/markdown")]

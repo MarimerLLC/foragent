@@ -51,6 +51,18 @@ public class ExecuteFormBatchCapabilityTests
         Assert.Contains("not in the allowlist", error);
     }
 
+    [Theory]
+    [InlineData("""[{"email":"a@x"}, null]""", "Row 1 is not an object (got null)")]
+    [InlineData("""["a"]""", "Row 0 is not an object (got a string)")]
+    [InlineData("""[{"email":"a@x"}, 42]""", "Row 1 is not an object (got a number)")]
+    public void Create_RejectsNonObjectRows_WithTheRowIndex(string rowsJson, string expected)
+    {
+        var (input, error) = CreateFromJson(
+            $$"""{"schemaRef":"sites/x","rows":{{rowsJson}},"allowedHosts":["example.com"]}""");
+        Assert.Null(input);
+        Assert.Contains(expected, error);
+    }
+
     [Fact]
     public void Create_NormalisesRowValuesToStrings()
     {
@@ -220,6 +232,42 @@ public class ExecuteFormBatchCapabilityTests
     }
 
     [Fact]
+    public async Task BrowserFailureMidBatch_KeepsTheRowsAlreadySubmitted()
+    {
+        var (cap, factory, _) = Build();
+        var opened = 0;
+        factory.PageResponder = (_, _) =>
+        {
+            if (++opened == 3)
+                throw new InvalidOperationException("browser crashed");
+            return Task.FromResult<IBrowserPage>(SubmittingPage());
+        };
+        var inlineJson = JsonSerializer.Serialize(SampleSchema(), FormSchema.SerializerOptions);
+
+        var outcome = await RunAsync(cap, $$"""
+            {
+              "schema": {{inlineJson}},
+              "allowedHosts": ["example.com"],
+              "rows": [
+                {"email":"a@example.com"}, {"email":"b@example.com"},
+                {"email":"c@example.com"}, {"email":"d@example.com"}
+              ]
+            }
+            """);
+
+        // Not an error result: the caller must learn which rows went through,
+        // or a retry would submit them twice.
+        Assert.False(outcome.IsError);
+        var result = outcome.Value!;
+        Assert.Equal("partial", result.Status);
+        Assert.Equal(2, result.SuccessCount);
+        Assert.Equal([0, 1], result.Rows.Select(r => r.Index));
+        Assert.Equal(2, result.Pending);
+        Assert.Contains("browser crashed", result.Error);
+        Assert.Contains("after 2 of 4", result.Error);
+    }
+
+    [Fact]
     public async Task MissingSchemaResource_ReportsError()
     {
         var (cap, _, _) = Build();
@@ -246,10 +294,9 @@ public class ExecuteFormBatchCapabilityTests
         var root = doc.RootElement.Clone();
         string? Str(string name) => root.TryGetProperty(name, out var v) ? v.GetString() : null;
 
-        IReadOnlyList<IReadOnlyDictionary<string, JsonElement>>? rows = null;
+        IReadOnlyList<JsonElement>? rows = null;
         if (root.TryGetProperty("rows", out var r))
-            rows = [.. r.EnumerateArray().Select(row =>
-                (IReadOnlyDictionary<string, JsonElement>)row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value))];
+            rows = [.. r.EnumerateArray()];
 
         string[]? hosts = root.TryGetProperty("allowedHosts", out var h)
             ? [.. h.EnumerateArray().Select(e => e.GetString()!)]

@@ -15,6 +15,9 @@ Foragent.
   caller identity comes from the key, never from tool arguments (§7.5).
 - Every tool runs as an **MCP task** when the client opts in (Tasks
   extension, execution mode `optional`), and as a plain call otherwise.
+  A task belongs to the tenant whose key created it: `tasks/get`,
+  `tasks/update` and `tasks/cancel` from any other key answer "task not
+  found", so a leaked task id doesn't expose the result.
 - Every tool reports **progress notifications** and honours cancellation.
 - Results come back as `structuredContent` (each tool advertises an
   `outputSchema`) plus the same JSON as a text block. Caller-facing
@@ -108,9 +111,16 @@ Result:
   "status": "done | partial | failed",
   "mode": "abort-on-first",
   "successCount": 2, "failureCount": 0, "pending": 0,
-  "rows": [ { "index": 0, "status": "success | validation-error | failed", "error": null } ]
+  "rows": [ { "index": 0, "status": "success | validation-error | failed", "error": null } ],
+  "error": null
 }
 ```
+
+If the browser fails partway through, the result is still a normal
+result, not an error: `rows` lists every row attempted, `pending` counts
+the rest, and `error` says what stopped the batch. Retry only the pending
+rows, because submissions can't be undone. Rows must be JSON objects; a
+null or non-object row is rejected up front with its index.
 
 Progress: `Submitting row N of M` before each row and `Row N of M:
 <status>` after it, with `progress`/`total` counting rows. A caller that

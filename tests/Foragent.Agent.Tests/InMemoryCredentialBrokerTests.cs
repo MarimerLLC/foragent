@@ -139,6 +139,28 @@ public class InMemoryCredentialBrokerTests
             list);
     }
 
+    [Fact]
+    public async Task EntryWithOnlyEmptyValues_IsNotConfigured()
+    {
+        // What docker-compose produces when the operator leaves
+        // FORAGENT_BLUESKY_* unset: the Kind is set, the values are empty.
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Credentials:bluesky-rocky:Kind"] = "username-password",
+                ["Credentials:bluesky-rocky:Values:identifier"] = "",
+                ["Credentials:bluesky-rocky:Values:password"] = "",
+            })
+            .Build();
+        using var services = new ServiceCollection()
+            .AddForagentCredentials(config)
+            .BuildServiceProvider();
+
+        Assert.Empty(await services.GetRequiredService<ICredentialCatalog>().ListAsync());
+        await Assert.ThrowsAsync<CredentialNotFoundException>(
+            () => services.GetRequiredService<ICredentialBroker>().ResolveAsync("bluesky-rocky"));
+    }
+
     private static IOptionsMonitor<T> Monitor<T>(IOptions<T> options) where T : class =>
         new StaticOptionsMonitor<T>(options.Value);
 

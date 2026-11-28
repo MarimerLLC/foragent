@@ -111,10 +111,10 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
             skills,
             NullLogger<ExecuteFormBatchCapability>.Instance);
 
-    private static IReadOnlyDictionary<string, JsonElement> Row(string json)
+    private static JsonElement Row(string json)
     {
         using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone());
+        return doc.RootElement.Clone();
     }
 
     private static async Task<SiteHost> StartSiteAsync(Action<WebApplication> configure)

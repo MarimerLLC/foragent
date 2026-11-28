@@ -54,7 +54,7 @@ public sealed record ExecuteFormBatchInput
     public static (ExecuteFormBatchInput? Input, string? Error) Create(
         string? schemaRef,
         JsonElement? schema,
-        IReadOnlyList<IReadOnlyDictionary<string, JsonElement>>? rows,
+        IReadOnlyList<JsonElement>? rows,
         IReadOnlyList<string>? allowedHosts,
         string? credentialId = null,
         string? mode = null,
@@ -112,12 +112,18 @@ public sealed record ExecuteFormBatchInput
             return Fail($"Inline schema URL '{inlineSchema.Url}' is not in the allowlist.");
 
         var normalised = new List<IReadOnlyDictionary<string, string>>(rows.Count);
-        foreach (var row in rows)
+        for (var i = 0; i < rows.Count; i++)
         {
+            // Rows arrive as raw JSON so a null, string or number row gets a
+            // row-indexed message here instead of a generic binding failure.
+            if (rows[i].ValueKind != JsonValueKind.Object)
+                return Fail($"Row {i} is not an object (got {Describe(rows[i].ValueKind)}). Each row must be an object of fieldName → value.");
+
             var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (key, value) in row)
+            foreach (var property in rows[i].EnumerateObject())
             {
-                dict[key] = value.ValueKind switch
+                var value = property.Value;
+                dict[property.Name] = value.ValueKind switch
                 {
                     JsonValueKind.String => value.GetString() ?? string.Empty,
                     JsonValueKind.Number => value.GetRawText(),
@@ -141,6 +147,15 @@ public sealed record ExecuteFormBatchInput
     }
 
     private static (ExecuteFormBatchInput?, string?) Fail(string message) => (null, message);
+
+    private static string Describe(JsonValueKind kind) => kind switch
+    {
+        JsonValueKind.Null or JsonValueKind.Undefined => "null",
+        JsonValueKind.Array => "an array",
+        JsonValueKind.String => "a string",
+        JsonValueKind.Number => "a number",
+        _ => "a boolean"
+    };
 }
 
 public enum ExecuteFormBatchMode

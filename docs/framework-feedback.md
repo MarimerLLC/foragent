@@ -806,6 +806,24 @@ streamable HTTP, an in-memory task store, in-process messaging.
   `ObjectDisposedException` on teardown. `ForagentHostSmokeTests`
   tolerates exactly that exception. Framework-level suggestion: guard
   `StopAsync` with a disposed flag.
+- **MCP SDK (not RockBot): tasks aren't tenant-scoped.** `IMcpTaskStore`
+  has no owner concept and its methods take no principal, and in a
+  stateless server any authenticated caller holding a task id could
+  `tasks/get` another tenant's result or `tasks/cancel` its run. Worse,
+  the SDK's `tasks/cancel` handler cancels the running execution
+  directly, so a store wrapper alone can't stop it. Foragent's
+  `TenantScopedMcpTaskStore` records the creating tenant (via
+  `IHttpContextAccessor`, which must be registered for ASP.NET to
+  populate it), and an incoming message filter rejects
+  `tasks/get|update|cancel` for other tenants' tasks before the SDK
+  handles them. RockBot's ResearchAgent has the same exposure if it ever
+  serves more than one caller. Worth raising upstream (an owner hook on
+  `IMcpTaskStore`).
+- **MCP SDK: output schemas and payloads need the same serializer
+  options.** The SDK generates `outputSchema` from the options passed to
+  `WithTools`; serializing `structuredContent` with different options
+  (camelCase enums, omitted nulls) produced a payload the schema didn't
+  describe. Foragent uses one `ToolJsonOptions` for both.
 - **Hosting an MCP server on the framework works the way ResearchAgent
   shows.** `AddRockBotHost` + `AddRockBotInProcessMessaging` +
   `AddMcpServer().WithHttpTransport(o => o.Stateless = true).WithTasks(…)`
@@ -827,11 +845,13 @@ streamable HTTP, an in-memory task store, in-process messaging.
 
 ### Verification
 
-- 69 unit tests in `Foragent.Agent.Tests`, including an in-process MCP
+- 81 unit tests in `Foragent.Agent.Tests`, including an in-process MCP
   harness (real Kestrel, real MCP client) covering annotations, 401 on a
-  missing or wrong key, Bearer auth, plain and task-mode calls, progress,
-  structured content, argument binding for rows and inline schemas,
-  resources, cancellation, and canary-secret absence.
+  missing or wrong key, Bearer auth, API-key reload, plain and task-mode
+  calls, cross-tenant task isolation, progress, structured content that
+  matches the output schema, argument binding for rows and inline
+  schemas (including non-object rows), resources, cancellation, and
+  canary-secret absence.
 - `ForagentHostSmokeTests`: the real `Program` with real Chromium and an
   unreachable LLM, driven over MCP.
 - A manual run of `samples/Foragent.Sample.Console` against

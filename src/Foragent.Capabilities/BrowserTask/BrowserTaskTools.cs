@@ -91,7 +91,7 @@ internal sealed class BrowserTaskTools
         var title = await _page.GetTitleAsync();
         var snapshot = await _page.AriaSnapshotAsync();
         _state.RecordNavigation(url);
-        _logger.LogInformation("browser_task step {Step}: snapshot {Url}", _state.Steps, url);
+        _logger.LogInformation("browser_task step {Step}: snapshot {Url}", _state.Steps, LogSafe.Url(url));
         await ReportStepAsync($"snapshot {url.Host}");
         return $"Url: {url}\nTitle: {title ?? "(none)"}\n\n{snapshot}";
     }
@@ -109,7 +109,7 @@ internal sealed class BrowserTaskTools
             return $"Rejected: host '{target.Host}' is not on the allowlist.";
         await _page.NavigateAsync(target);
         _state.RecordNavigation(target);
-        _logger.LogInformation("browser_task step {Step}: navigate {Url}", _state.Steps, target);
+        _logger.LogInformation("browser_task step {Step}: navigate {Url}", _state.Steps, LogSafe.Url(target));
         await ReportStepAsync($"navigate {target.Host}");
         return $"Loaded {target}. Call snapshot to see the page.";
     }

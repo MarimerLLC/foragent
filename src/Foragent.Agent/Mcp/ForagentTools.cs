@@ -43,9 +43,31 @@ internal sealed class ForagentTools(
     public const string LearnFormSchemaName = "learn_form_schema";
     public const string ExecuteFormBatchName = "execute_form_batch";
 
-    /// <summary>Compact form of <see cref="FormSchema.SerializerOptions"/> for results.</summary>
-    internal static readonly JsonSerializerOptions ResultJsonOptions =
-        new(FormSchema.SerializerOptions) { WriteIndented = false };
+    /// <summary>
+    /// The one set of JSON options for this tool surface: the SDK generates
+    /// each tool's input and output schema from them (passed to
+    /// <c>WithTools</c>) and <see cref="ToResult{T}"/> serializes
+    /// <c>structuredContent</c> with them, so the advertised
+    /// <c>outputSchema</c> and the payload can't disagree. Enums are camelCase
+    /// strings (<c>"email"</c>, <c>"textArea"</c>), matching the persisted
+    /// <see cref="FormSchema"/> format, and nulls are written rather than
+    /// omitted, because the schema lists nullable record properties as
+    /// required.
+    /// </summary>
+    internal static readonly JsonSerializerOptions ToolJsonOptions = CreateToolJsonOptions();
+
+    private static JsonSerializerOptions CreateToolJsonOptions()
+    {
+        var options = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never,
+            WriteIndented = false,
+        };
+        // First matching converter wins; put ours ahead of any default enum handling.
+        options.Converters.Insert(0, new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        options.MakeReadOnly(populateMissingResolver: true);
+        return options;
+    }
 
     [McpServerTool(
         Name = BrowserTaskName,
@@ -127,7 +149,7 @@ internal sealed class ForagentTools(
         using var scope = BeginCallerScope(caller, LearnFormSchemaName);
         logger.LogInformation(
             "learn_form_schema for {CallerId}: url={Url} allowedHosts={AllowedHosts} credential={CredentialId}",
-            caller.CallerId, input.Url, input.Allowlist.Patterns, input.CredentialId ?? "(none)");
+            caller.CallerId, LogSafe.Url(input.Url), input.Allowlist.Patterns, input.CredentialId ?? "(none)");
 
         var outcome = await learnFormSchema.ExecuteAsync(input, new McpTaskInteraction(progress), cancellationToken);
         return ToResult(outcome);
@@ -151,7 +173,8 @@ internal sealed class ForagentTools(
     public async Task<CallToolResult> ExecuteFormBatchAsync(
         RequestContext<CallToolRequestParams> request,
         IProgress<ProgressNotificationValue> progress,
-        [Description("Rows to submit; each is an object of fieldName → value.")] Dictionary<string, JsonElement>[] rows,
+        [Description("Rows to submit. Each row is an object of fieldName → value (string, number or boolean), e.g. {\"email\":\"a@example.com\",\"subscribe\":true}.")]
+        JsonElement[] rows,
         [Description("Host patterns the browser may visit; must include the form's host.")] string[] allowedHosts,
         [Description("Skill name of a schema saved by learn_form_schema (e.g. sites/example-com/forms/contact).")] string? schemaRef = null,
         [Description("Inline FormSchema object, as returned by learn_form_schema. Use instead of schemaRef.")] JsonElement? schema = null,
@@ -191,7 +214,7 @@ internal sealed class ForagentTools(
         if (outcome.IsError)
             return Error(outcome.Error!);
 
-        var element = JsonSerializer.SerializeToElement(outcome.Value, ResultJsonOptions);
+        var element = JsonSerializer.SerializeToElement(outcome.Value, ToolJsonOptions);
         return new CallToolResult
         {
             Content = [new TextContentBlock { Text = element.GetRawText() }],

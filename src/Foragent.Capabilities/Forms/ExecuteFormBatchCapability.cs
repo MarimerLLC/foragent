@@ -60,7 +60,7 @@ public sealed class ExecuteFormBatchCapability(
             return Fail("Schema does not specify a submit selector — cannot submit without it.");
 
         var results = new List<RowResult>(input.Rows.Count);
-        var submittedAny = false;
+        string? batchError = null;
 
         try
         {
@@ -76,8 +76,6 @@ public sealed class ExecuteFormBatchCapability(
 
                 var rowResult = await SubmitRowAsync(session, schema, row, input.SuccessIndicator, i, ct);
                 results.Add(rowResult);
-                if (rowResult.Status == RowStatus.Success)
-                    submittedAny = true;
 
                 // Partial results ride on the progress stream: a caller that
                 // loses the final result still knows which rows went through.
@@ -94,22 +92,37 @@ public sealed class ExecuteFormBatchCapability(
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            // A cancelled caller won't receive a result, but submissions can't
+            // be undone: leave the operator a record of which rows went
+            // through, so a retry doesn't submit them twice.
+            logger.LogWarning(
+                "execute_form_batch cancelled after {Attempted} of {Total} row(s); submitted rows: [{Submitted}]",
+                results.Count, input.Rows.Count,
+                string.Join(",", results.Where(r => r.Status == RowStatus.Success).Select(r => r.Index)));
             throw;
         }
         catch (Exception ex)
         {
+            // Keep the rows already attempted in the result: a caller that
+            // retries everything would otherwise submit them twice.
             logger.LogWarning(ex, "execute_form_batch failed outside the row loop after {Count} row(s)", results.Count);
-            return Fail($"Batch failed: {ex.Message}");
+            batchError = $"Batch stopped after {results.Count} of {input.Rows.Count} row(s): {ex.Message}";
         }
 
+        return BuildResult(input, results, batchError);
+    }
+
+    private static FormBatchResult BuildResult(
+        ExecuteFormBatchInput input, IReadOnlyList<RowResult> results, string? batchError)
+    {
         var successCount = results.Count(r => r.Status == RowStatus.Success);
         var failureCount = results.Count(r => r.Status != RowStatus.Success);
         var pending = input.Rows.Count - results.Count;
 
         string status;
-        if (failureCount == 0 && pending == 0)
+        if (failureCount == 0 && pending == 0 && batchError is null)
             status = "done";
-        else if (submittedAny)
+        else if (successCount > 0)
             status = "partial";
         else
             status = "failed";
@@ -120,7 +133,8 @@ public sealed class ExecuteFormBatchCapability(
             SuccessCount: successCount,
             FailureCount: failureCount,
             Pending: pending,
-            Rows: [.. results.Select(r => new FormBatchRowResult(r.Index, StatusText(r.Status), r.Error))]);
+            Rows: [.. results.Select(r => new FormBatchRowResult(r.Index, StatusText(r.Status), r.Error))],
+            Error: batchError);
     }
 
     private static string StatusText(RowStatus status) => status switch
@@ -300,7 +314,8 @@ public sealed class ExecuteFormBatchCapability(
 /// Outcome of <c>execute_form_batch</c>. <see cref="Status"/> is <c>done</c>
 /// (every row succeeded), <c>partial</c> (some rows submitted) or <c>failed</c>
 /// (none did). <see cref="Pending"/> counts rows never attempted because the
-/// batch aborted.
+/// batch aborted. <see cref="Error"/> is set when the batch stopped on a
+/// browser failure; <see cref="Rows"/> still lists every row attempted.
 /// </summary>
 public sealed record FormBatchResult(
     [property: JsonPropertyName("status")] string Status,
@@ -308,7 +323,8 @@ public sealed record FormBatchResult(
     [property: JsonPropertyName("successCount")] int SuccessCount,
     [property: JsonPropertyName("failureCount")] int FailureCount,
     [property: JsonPropertyName("pending")] int Pending,
-    [property: JsonPropertyName("rows")] IReadOnlyList<FormBatchRowResult> Rows);
+    [property: JsonPropertyName("rows")] IReadOnlyList<FormBatchRowResult> Rows,
+    [property: JsonPropertyName("error")] string? Error = null);
 
 /// <summary>One attempted row: <c>success</c>, <c>validation-error</c> or <c>failed</c>.</summary>
 public sealed record FormBatchRowResult(

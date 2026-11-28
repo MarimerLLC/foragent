@@ -79,7 +79,7 @@ public sealed class LearnFormSchemaCapability(
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "learn_form_schema failed for {Url}", input.Url);
+            logger.LogWarning(ex, "learn_form_schema failed for {Url}", LogSafe.Url(input.Url));
             return Fail($"Form scan failed: {ex.Message}");
         }
 

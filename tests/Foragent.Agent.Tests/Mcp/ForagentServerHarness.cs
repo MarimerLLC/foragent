@@ -30,6 +30,10 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
     public const string ApiKey = "test-key-123";
     public const string CallerId = "test-caller";
 
+    /// <summary>A second, unrelated tenant.</summary>
+    public const string OtherApiKey = "other-key-456";
+    public const string OtherCallerId = "other-caller";
+
     /// <summary>A credential whose value must never leave the process.</summary>
     public const string CanaryCredentialId = "canary-site";
     public const string CanarySecret = "CANARY-7f3e9b-do-not-leak";
@@ -65,6 +69,7 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             [$"ApiKeys:{ApiKey}:CallerId"] = CallerId,
+            [$"ApiKeys:{OtherApiKey}:CallerId"] = OtherCallerId,
             [$"Credentials:{CanaryCredentialId}:Kind"] = "username-password",
             [$"Credentials:{CanaryCredentialId}:Values:identifier"] = "someone",
             [$"Credentials:{CanaryCredentialId}:Values:password"] = CanarySecret,

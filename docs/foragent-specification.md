@@ -744,6 +744,10 @@ request payloads. v0.3 authenticates with an API key (`X-Api-Key` or
 `Authorization: Bearer`) that maps to a caller id and tenant id; MCP
 OAuth replaces it later, with the same claims.
 
+- MCP tasks are owned by the tenant that created them. Another tenant's
+  `tasks/get`, `tasks/update` or `tasks/cancel` is answered as if the
+  task didn't exist, so a task id is not a bearer secret.
+
 - Browser contexts are per-task; cross-task contamination is impossible.
 - Credential namespaces are per-tenant. A tenant's broker queries are
   scoped to its own credential namespace.

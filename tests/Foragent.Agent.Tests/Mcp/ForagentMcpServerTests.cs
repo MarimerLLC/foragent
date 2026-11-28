@@ -322,6 +322,94 @@ public class ForagentMcpServerTests
             () => client.ReadResourceAsync("foragent://skills/internal/not-exposed").AsTask());
     }
 
+    [Fact]
+    public async Task Tasks_AreInvisibleToOtherTenants()
+    {
+        var model = new BlockingChatClient();
+        await using var server = await ForagentServerHarness.StartAsync(model);
+        var owner = await server.ConnectAsync();
+        var other = await server.ConnectAsync(ForagentServerHarness.OtherApiKey);
+
+        var created = await owner.CallToolAsTaskAsync(
+            ForagentServerHarness.Call(ForagentTools.BrowserTaskName, new { intent = "wait", allowedHosts = new[] { "*" } }));
+        Assert.True(created.IsTask);
+        var taskId = created.TaskCreated!.TaskId;
+        await model.Started.Task.WaitAsync(Timeout);
+
+        // The owner sees its task.
+        var mine = await owner.GetTaskAsync(taskId);
+        Assert.Equal(McpTaskStatus.Working, mine.Status);
+
+        // Another tenant can neither read nor cancel it, even with the id.
+        await Assert.ThrowsAnyAsync<McpException>(() => other.GetTaskAsync(taskId).AsTask());
+        try
+        {
+            await other.CancelTaskAsync(taskId);
+        }
+        catch (McpException)
+        {
+            // Refused as unknown — also fine.
+        }
+        await Task.Delay(300);
+        Assert.False(model.Cancelled.Task.IsCompleted, "another tenant's cancel reached the run");
+        Assert.Equal(McpTaskStatus.Working, (await owner.GetTaskAsync(taskId)).Status);
+
+        // The owner can cancel it.
+        await owner.CancelTaskAsync(taskId);
+        await model.Cancelled.Task.WaitAsync(Timeout);
+    }
+
+    [Fact]
+    public async Task OutputSchemas_DescribeTheSerializedPayload()
+    {
+        var model = new ScriptedChatClient(
+            ScriptedChatClient.ToolCall("done", new { summary = "no result value" }),
+            ScriptedChatClient.Text("stopping"));
+        await using var server = await ForagentServerHarness.StartAsync(model);
+        var client = await server.ConnectAsync();
+        var tools = (await client.ListToolsAsync()).ToDictionary(t => t.Name);
+
+        // Enum values in the schema are the camelCase strings the payload carries.
+        var learnSchema = tools[ForagentTools.LearnFormSchemaName].ProtocolTool.OutputSchema!.Value.GetRawText();
+        Assert.Contains("\"textArea\"", learnSchema);
+        Assert.Contains("\"email\"", learnSchema);
+        Assert.DoesNotContain("\"TextArea\"", learnSchema);
+
+        // A null value is written, not omitted, so properties the schema
+        // requires are always present.
+        var result = await client.CallToolAsync(
+            ForagentTools.BrowserTaskName,
+            new Dictionary<string, object?> { ["intent"] = "go", ["allowedHosts"] = new[] { "*" } });
+        var structured = Assert.IsType<JsonElement>(result.StructuredContent);
+        Assert.Equal(JsonValueKind.Null, structured.GetProperty("result").ValueKind);
+
+        var browserSchema = tools[ForagentTools.BrowserTaskName].ProtocolTool.OutputSchema!.Value;
+        if (browserSchema.TryGetProperty("required", out var required))
+        {
+            foreach (var name in required.EnumerateArray())
+                Assert.True(structured.TryGetProperty(name.GetString()!, out _), $"required '{name}' missing from payload");
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteFormBatch_NullRow_IsARowIndexedError()
+    {
+        await using var server = await ForagentServerHarness.StartAsync(new ScriptedChatClient());
+        var client = await server.ConnectAsync();
+
+        var result = await client.CallToolAsync(
+            ForagentTools.ExecuteFormBatchName,
+            new Dictionary<string, object?>
+            {
+                ["schemaRef"] = "sites/example-com/forms/contact",
+                ["allowedHosts"] = new[] { "example.com" },
+                ["rows"] = new object?[] { new Dictionary<string, object> { ["email"] = "a@x" }, null },
+            });
+
+        Assert.True(result.IsError);
+        Assert.Contains("Row 1 is not an object", Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text);
+    }
+
     private sealed class RecordingProgress : IProgress<ProgressNotificationValue>
     {
         private readonly List<ProgressNotificationValue> _values = [];
