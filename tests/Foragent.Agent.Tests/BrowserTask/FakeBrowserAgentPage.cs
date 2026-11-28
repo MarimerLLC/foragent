@@ -4,59 +4,103 @@ namespace Foragent.Agent.Tests.BrowserTask;
 
 internal sealed class FakeBrowserAgentPage : IBrowserAgentPage
 {
-    public List<string> Actions { get; } = [];
+    private readonly Lock _gate = new();
+    private readonly List<string> _actions = [];
+
+    /// <summary>Everything the page was asked to do, in order. Typed text is recorded by length only.</summary>
+    public List<string> Actions
+    {
+        get { lock (_gate) return [.. _actions]; }
+    }
+
     public Uri CurrentUrl { get; set; } = new("about:blank");
     public string Snapshot { get; set; } = "- heading: stub page\n- button \"ok\" [ref=e1]";
     public string? Title { get; set; } = "stub";
+
+    /// <summary>
+    /// What <see cref="DescribeRefAsync"/> returns per ref. A ref with no entry
+    /// describes as a plain, non-consequential button named after the ref.
+    /// </summary>
+    public Dictionary<string, ElementDescription> Descriptions { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>The refs actually clicked, in order.</summary>
+    public IReadOnlyList<string> Clicks
+    {
+        get { lock (_gate) return [.. _actions.Where(a => a.StartsWith("click:")).Select(a => a["click:".Length..])]; }
+    }
+
+    private void Record(string action)
+    {
+        lock (_gate) _actions.Add(action);
+    }
 
     public Task<string?> GetTitleAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(Title);
 
     public Task NavigateAsync(Uri url, CancellationToken cancellationToken = default)
     {
-        Actions.Add($"navigate:{url}");
+        Record($"navigate:{url}");
         CurrentUrl = url;
         return Task.CompletedTask;
     }
 
     public Task<string> AriaSnapshotAsync(CancellationToken cancellationToken = default)
     {
-        Actions.Add("snapshot");
+        Record("snapshot");
         return Task.FromResult(Snapshot);
     }
 
     public Task ClickByRefAsync(string elementRef, CancellationToken cancellationToken = default)
     {
-        Actions.Add($"click:{elementRef}");
+        Record($"click:{elementRef}");
         return Task.CompletedTask;
     }
 
     public Task TypeByRefAsync(string elementRef, string text, CancellationToken cancellationToken = default)
     {
-        Actions.Add($"type:{elementRef}:{text.Length}");
+        Record($"type:{elementRef}:{text.Length}");
         return Task.CompletedTask;
     }
 
     public Task WaitForRefAsync(string elementRef, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
     {
-        Actions.Add($"wait:{elementRef}");
+        Record($"wait:{elementRef}");
         return Task.CompletedTask;
     }
 
+    public Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Descriptions.TryGetValue(elementRef, out var d)
+            ? d
+            : new ElementDescription("button", "button", $"button {elementRef}", "button", null));
+
     public ValueTask DisposeAsync()
     {
-        Actions.Add("dispose");
+        Record("dispose");
         return ValueTask.CompletedTask;
     }
+
+    // Common element shapes for tests.
+    public static ElementDescription PostButton(string name = "Post") => new("button", "button", name, "submit", "post");
+
+    public static ElementDescription TextBox(string name, string type = "text", string? autocomplete = null) =>
+        new("input", "textbox", name, type, "post", autocomplete);
 }
 
-internal sealed class FakeAgentBrowserSession(FakeBrowserAgentPage page) : IBrowserSession
+internal sealed class FakeAgentBrowserSession(FakeBrowserAgentPage page, Func<string> exportState) : IBrowserSession
 {
     public Task<IBrowserPage> OpenPageAsync(Uri url, CancellationToken ct = default) =>
         throw new NotSupportedException();
 
     public Task<IBrowserAgentPage> OpenAgentPageAsync(CancellationToken ct = default) =>
         Task.FromResult<IBrowserAgentPage>(page);
+
+    public int Exports { get; private set; }
+
+    public Task<string> ExportStorageStateAsync(CancellationToken ct = default)
+    {
+        Exports++;
+        return Task.FromResult(exportState());
+    }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
@@ -66,16 +110,28 @@ internal sealed class FakeAgentBrowserSessionFactory(FakeBrowserAgentPage page) 
     public Func<Uri, bool>? CapturedAllowlist { get; private set; }
     public int SessionsCreated { get; private set; }
 
-    public Task<IBrowserSession> CreateSessionAsync(CancellationToken ct = default)
-    {
-        SessionsCreated++;
-        return Task.FromResult<IBrowserSession>(new FakeAgentBrowserSession(page));
-    }
+    /// <summary>The storage state each session was created with (null for a fresh one).</summary>
+    public List<string?> StorageStates { get; } = [];
 
-    public Task<IBrowserSession> CreateSessionAsync(Func<Uri, bool> allowedHost, CancellationToken ct = default)
+    /// <summary>What a session's export returns.</summary>
+    public string ExportedState { get; set; } = """{"cookies":[{"name":"sid","value":"fake"}],"origins":[]}""";
+
+    /// <summary>The sessions handed out, in order.</summary>
+    public List<FakeAgentBrowserSession> Sessions { get; } = [];
+
+    public Task<IBrowserSession> CreateSessionAsync(CancellationToken ct = default) =>
+        CreateSessionAsync(_ => true, null, ct);
+
+    public Task<IBrowserSession> CreateSessionAsync(Func<Uri, bool> allowedHost, CancellationToken ct = default) =>
+        CreateSessionAsync(allowedHost, null, ct);
+
+    public Task<IBrowserSession> CreateSessionAsync(Func<Uri, bool> allowedHost, string? storageState, CancellationToken ct = default)
     {
         CapturedAllowlist = allowedHost;
         SessionsCreated++;
-        return Task.FromResult<IBrowserSession>(new FakeAgentBrowserSession(page));
+        StorageStates.Add(storageState);
+        var session = new FakeAgentBrowserSession(page, () => ExportedState);
+        Sessions.Add(session);
+        return Task.FromResult<IBrowserSession>(session);
     }
 }

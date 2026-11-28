@@ -4,7 +4,11 @@
     <PackageReference Include="Microsoft.Extensions.AI.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
     <PackageReference Include="RockBot.Host.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Foragent.Agent.Tests" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Foragent.Browser\Foragent.Browser.csproj" />

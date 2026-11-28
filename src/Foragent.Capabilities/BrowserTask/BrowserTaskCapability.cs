@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Serialization;
 using Foragent.Browser;
+using Foragent.Capabilities.Confirmation;
 using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -25,8 +26,13 @@ public sealed class BrowserTaskCapability(
     ICredentialBroker credentialBroker,
     BrowserTaskPriming priming,
     ISkillStore skillStore,
+    ConfirmationGate confirmationGate,
+    ISessionStateStore sessionStates,
     ILogger<BrowserTaskCapability> logger)
 {
+    /// <summary>The error for a <c>sessionRef</c> that is unknown, expired or another tenant's (all read the same).</summary>
+    public const string UnknownSessionRefError = "sessionRef is unknown or expired; start the task again.";
+
     private const string SystemPrompt = """
         You drive a real web browser to accomplish a task on behalf of another agent.
 
@@ -36,6 +42,7 @@ public sealed class BrowserTaskCapability(
           - click(ref) — click an element by its [ref=eN] id from the latest snapshot.
           - type(ref, text) — fill an input by ref with the given text.
           - wait_for(ref, timeoutSeconds?) — wait for an element to be visible.
+          - confirm(ref, action, summary) — ask the human to approve a click. Call it immediately before clicking anything that posts, sends, submits, deletes or publishes, after typing everything that click will send.
           - done(summary, result?) — call exactly once when the task is complete. After calling done, return a short final message and DO NOT emit further tool calls.
           - fail(reason) — call if the task cannot be completed. After calling fail, stop emitting tool calls.
 
@@ -43,15 +50,27 @@ public sealed class BrowserTaskCapability(
           - Stay on the allowlisted hosts the caller provided. Off-list navigations are rejected.
           - If an element you want is not in the latest snapshot, re-snapshot rather than guessing a ref.
           - Never enter credentials or secrets yourself — if the task needs authentication, call fail and explain.
+          - Before clicking anything that posts, sends, submits, deletes or publishes, call confirm(ref, action, summary) for that exact ref, then click it. Typing or navigating after confirm cancels the approval; confirm again. A consequential click without a fresh approval is refused.
+          - If confirm says the task ended (the human rejected it, or nobody could be asked), that is final: stop calling tools. Do not look for another way to do the same thing.
+          - Never create accounts, buy, purchase, pay, check out, place orders, transfer money, or change permissions or security settings. If the task needs any of these, call fail and explain.
           - Be efficient: each tool call counts toward a step budget.
           - When the task is done, call done() with a concise summary. If the caller asked for a specific value (e.g. a page title), include it as the result argument.
         """;
 
     public async Task<CapabilityOutcome<BrowserTaskResult>> ExecuteAsync(
         BrowserTaskInput input,
+        ICallerContext caller,
         ITaskInteraction interaction,
         CancellationToken ct)
     {
+        string? storageState = null;
+        if (input.SessionRef is not null)
+        {
+            storageState = sessionStates.TryGet(caller.TenantId, input.SessionRef);
+            if (storageState is null)
+                return CapabilityOutcome<BrowserTaskResult>.Fail(UnknownSessionRefError);
+        }
+
         // credentialId is accepted by the input shape but not consumed by the
         // planner yet. Resolve it so we fail fast (and audit-log access) if the
         // caller references an unknown id. Step 12 uses the resolved values
@@ -75,14 +94,18 @@ public sealed class BrowserTaskCapability(
 
         try
         {
-            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, linkedCts.Token);
+            await using var session = await browserFactory.CreateSessionAsync(
+                input.Allowlist.IsAllowed, storageState, linkedCts.Token);
             await using var page = await session.OpenAgentPageAsync(linkedCts.Token);
 
             if (input.Url is not null)
                 await page.NavigateAsync(input.Url, linkedCts.Token);
 
             state.MaxSteps = input.MaxSteps;
-            var tools = new BrowserTaskTools(page, state, input.Allowlist, interaction, logger).BuildFunctions();
+            var confirmation = new BrowserTaskConfirmation(
+                confirmationGate, session, caller, input.Confirm,
+                new BudgetClock(budgetCts, TimeSpan.FromSeconds(input.MaxSeconds)), ct);
+            var tools = new BrowserTaskTools(page, state, input.Allowlist, interaction, confirmation, logger).BuildFunctions();
 
             var primingText = await priming.BuildAsync(input.Intent, input.Allowlist, linkedCts.Token);
             var messages = new List<ChatMessage>
@@ -143,6 +166,8 @@ public sealed class BrowserTaskCapability(
         sb.Append("Step budget: ").Append(input.MaxSteps).Append(" steps / ").Append(input.MaxSeconds).AppendLine("s wall-clock.");
         if (input.CredentialId is not null)
             sb.AppendLine("A credential id was provided but is not yet exposed as a tool. If authentication is required, call fail().");
+        if (input.SessionRef is not null)
+            sb.AppendLine("This run resumes an earlier, suspended attempt: the browser starts with that attempt's cookies and storage, but not its page. Work from the intent again.");
         if (!string.IsNullOrWhiteSpace(primingText))
         {
             sb.AppendLine();
@@ -282,28 +307,62 @@ public sealed class BrowserTaskCapability(
         return string.IsNullOrEmpty(slug) ? "task" : slug;
     }
 
-    private static BrowserTaskResult BuildResult(BrowserTaskInput input, BrowserTaskState state) => new(
-        Status: state.IsDone ? "done" : state.IsFailed ? "failed" : "incomplete",
-        Summary: state.IsDone
-            ? state.Summary
-            : state.IsFailed
-                ? state.FailureReason
-                : $"Task did not terminate within {input.MaxSteps} steps / {input.MaxSeconds}s.",
-        Result: state.Result,
-        Steps: state.Steps,
-        Navigations: [.. state.Navigations.Select(u => u.ToString())]);
+    private static BrowserTaskResult BuildResult(BrowserTaskInput input, BrowserTaskState state)
+    {
+        var navigations = state.Navigations.Select(u => u.ToString()).ToList();
+        if (state.EndedBy is { } outcome)
+        {
+            var (status, summary) = DescribeEnded(outcome, state.EndedAction ?? "the step");
+            return new BrowserTaskResult(status, summary, null, state.Steps, navigations, state.SessionRef);
+        }
+
+        return new BrowserTaskResult(
+            Status: state.IsDone ? "done" : state.IsFailed ? "failed" : "incomplete",
+            Summary: state.IsDone
+                ? state.Summary
+                : state.IsFailed
+                    ? state.FailureReason
+                    : $"Task did not terminate within {input.MaxSteps} steps / {input.MaxSeconds}s.",
+            Result: state.Result,
+            Steps: state.Steps,
+            Navigations: navigations);
+    }
+
+    /// <summary>
+    /// The status and caller-facing summary for work a confirmation stopped:
+    /// <c>rejected</c> (declined, or nobody could be asked) or <c>suspended</c>
+    /// (timed out, or the pod was full; resumable with the sessionRef).
+    /// </summary>
+    internal static (string Status, string Summary) DescribeEnded(ConfirmationOutcome outcome, string action) => outcome switch
+    {
+        ConfirmationOutcome.Rejected => ("rejected",
+            $"The human rejected \"{action}\", so it was not done. Don't retry it without asking them."),
+        ConfirmationOutcome.Unavailable => ("rejected",
+            $"\"{action}\" needs a human to confirm it, and this call has no way to ask, so it was not done. "
+            + "Run the tool as an MCP task, or call it from a client that supports elicitation."),
+        ConfirmationOutcome.TimedOut => ("suspended",
+            $"Nobody confirmed \"{action}\" in time, so it was not done. The browser state was saved: call the tool "
+            + "again with the same arguments plus this sessionRef to resume."),
+        ConfirmationOutcome.HoldRefused => ("suspended",
+            $"\"{action}\" needs confirmation, but Foragent is already holding its maximum of waiting browser sessions, "
+            + "so it was not done. The browser state was saved: retry later with this sessionRef to resume."),
+        _ => ("failed", $"\"{action}\" was not done."),
+    };
 }
 
 /// <summary>
 /// Outcome of a <c>browser_task</c> run. <see cref="Status"/> is
-/// <c>done</c>, <c>failed</c> (the planner called <c>fail</c>) or
-/// <c>incomplete</c> (budget exhausted); <see cref="Summary"/> is the
-/// primary human-readable signal and <see cref="Result"/> carries any value
-/// the intent asked for.
+/// <c>done</c>, <c>failed</c> (the planner called <c>fail</c>),
+/// <c>incomplete</c> (budget exhausted), <c>rejected</c> (a consequential step
+/// was declined, or nobody could be asked) or <c>suspended</c> (nobody
+/// answered in time, or the pod was full; resume with <see cref="SessionRef"/>).
+/// <see cref="Summary"/> is the primary human-readable signal and
+/// <see cref="Result"/> carries any value the intent asked for.
 /// </summary>
 public sealed record BrowserTaskResult(
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("summary")] string? Summary,
     [property: JsonPropertyName("result")] string? Result,
     [property: JsonPropertyName("steps")] int Steps,
-    [property: JsonPropertyName("navigations")] IReadOnlyList<string> Navigations);
+    [property: JsonPropertyName("navigations")] IReadOnlyList<string> Navigations,
+    [property: JsonPropertyName("sessionRef")] string? SessionRef = null);

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Foragent.Capabilities.BrowserTask;
+using Foragent.Capabilities.Confirmation;
 
 namespace Foragent.Capabilities.Forms;
 
@@ -17,8 +18,12 @@ public sealed record ExecuteFormBatchInput
         HostAllowlist allowlist,
         string? credentialId,
         ExecuteFormBatchMode mode,
-        string? successIndicator)
+        string? successIndicator,
+        ConfirmPolicy confirm,
+        string? sessionRef)
     {
+        Confirm = confirm;
+        SessionRef = sessionRef;
         SchemaRef = schemaRef;
         InlineSchema = inlineSchema;
         Rows = rows;
@@ -45,6 +50,16 @@ public sealed record ExecuteFormBatchInput
     /// <summary>Optional CSS selector that signals a successful submission.</summary>
     public string? SuccessIndicator { get; }
 
+    /// <summary>Whether to ask the human once before the first row is submitted (spec §5.7 item 3).</summary>
+    public ConfirmPolicy Confirm { get; }
+
+    /// <summary>Optional ref of a saved session state to resume from (a suspended result's <c>sessionRef</c>).</summary>
+    public string? SessionRef { get; }
+
+    /// <summary>The same input with a different confirmation policy.</summary>
+    public ExecuteFormBatchInput WithConfirm(ConfirmPolicy confirm) =>
+        new(SchemaRef, InlineSchema, Rows, Allowlist, CredentialId, Mode, SuccessIndicator, confirm, SessionRef);
+
     /// <summary>
     /// Validates the raw arguments. <paramref name="schema"/> is the inline
     /// <see cref="FormSchema"/> as JSON (deserialised with
@@ -58,7 +73,9 @@ public sealed record ExecuteFormBatchInput
         IReadOnlyList<string>? allowedHosts,
         string? credentialId = null,
         string? mode = null,
-        string? successIndicator = null)
+        string? successIndicator = null,
+        string? confirm = null,
+        string? sessionRef = null)
     {
         schemaRef = string.IsNullOrWhiteSpace(schemaRef) ? null : schemaRef.Trim();
 
@@ -107,6 +124,10 @@ public sealed record ExecuteFormBatchInput
         if (parsedMode is null)
             return Fail($"Unknown 'mode' '{mode}'. Valid values: 'abort-on-first' (default), 'continue'.");
 
+        var (policy, confirmError) = ConfirmPolicyParser.Parse(confirm);
+        if (policy is null)
+            return Fail(confirmError!);
+
         if (inlineSchema is not null &&
             (!Uri.TryCreate(inlineSchema.Url, UriKind.Absolute, out var schemaUrl) || !allowlist.IsAllowed(schemaUrl)))
             return Fail($"Inline schema URL '{inlineSchema.Url}' is not in the allowlist.");
@@ -143,7 +164,9 @@ public sealed record ExecuteFormBatchInput
             allowlist,
             string.IsNullOrWhiteSpace(credentialId) ? null : credentialId.Trim(),
             parsedMode.Value,
-            string.IsNullOrWhiteSpace(successIndicator) ? null : successIndicator.Trim()), null);
+            string.IsNullOrWhiteSpace(successIndicator) ? null : successIndicator.Trim(),
+            policy.Value,
+            string.IsNullOrWhiteSpace(sessionRef) ? null : sessionRef.Trim()), null);
     }
 
     private static (ExecuteFormBatchInput?, string?) Fail(string message) => (null, message);

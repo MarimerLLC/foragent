@@ -243,7 +243,8 @@ public class ForagentMcpServerTests
     {
         await using var server = await ForagentServerHarness.StartAsync(new ScriptedChatClient());
         server.Browser.PageResponder = _ => ExecuteFormBatchCapabilityTests.SubmittingPage();
-        var client = await server.ConnectAsync();
+        // The batch is confirmed once (through MRTR, since this is a plain call).
+        var client = await server.ConnectAsync(elicit: ForagentServerHarness.Answer("approve"));
         var progress = new RecordingProgress();
         var schema = JsonSerializer.SerializeToElement(
             ExecuteFormBatchCapabilityTests.SampleSchema(), Capabilities.Forms.FormSchema.SerializerOptions);

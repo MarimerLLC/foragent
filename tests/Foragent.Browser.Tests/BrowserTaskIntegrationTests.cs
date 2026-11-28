@@ -159,12 +159,15 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
             memory,
             NullLogger<BrowserTaskPriming>.Instance);
 
+        var (gate, store) = BrowserTestConfirmation.Create();
         return new BrowserTaskCapability(
             fixture.Factory,
             chatClient,
             new NoCredentialsBroker(),
             priming,
             skillStore,
+            gate,
+            store,
             NullLogger<BrowserTaskCapability>.Instance);
     }
 
@@ -199,7 +202,10 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
     {
         var (input, error) = BrowserTaskInput.Create(intent, ["127.0.0.1"], url, maxSteps: maxSteps);
         Assert.Null(error);
-        var outcome = await capability.ExecuteAsync(input!, NullTaskInteraction.Instance, CancellationToken.None);
+        // Approves any confirmation, so a form-submitting benchmark also
+        // measures whether the planner calls confirm before the submit click.
+        var outcome = await capability.ExecuteAsync(
+            input!, AnonymousCallerContext.Instance, new ApprovingInteraction(), CancellationToken.None);
         Assert.False(outcome.IsError, outcome.Error);
         return outcome.Value!;
     }

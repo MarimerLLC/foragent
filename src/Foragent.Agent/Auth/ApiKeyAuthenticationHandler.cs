@@ -19,6 +19,13 @@ public sealed class ApiKeyEntry
 
     /// <summary>Tenant the caller belongs to. Defaults to <see cref="CallerId"/>.</summary>
     public string? TenantId { get; set; }
+
+    /// <summary>
+    /// Whether this caller may pass <c>confirm: "never"</c> to skip the human
+    /// confirmation before consequential steps. Off by default; only for
+    /// trusted callers that confirm on their own side.
+    /// </summary>
+    public bool AllowConfirmNever { get; set; }
 }
 
 public sealed class ApiKeyAuthenticationOptions : AuthenticationSchemeOptions
@@ -43,6 +50,7 @@ public sealed class ApiKeyAuthenticationHandler(
     public const string HeaderName = "X-Api-Key";
     public const string CallerIdClaim = "foragent:caller";
     public const string TenantIdClaim = "foragent:tenant";
+    public const string AllowConfirmNeverClaim = "foragent:allow-confirm-never";
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
@@ -59,13 +67,16 @@ public sealed class ApiKeyAuthenticationHandler(
         }
 
         var tenant = string.IsNullOrWhiteSpace(match.TenantId) ? match.CallerId : match.TenantId;
-        var identity = new ClaimsIdentity(
+        List<Claim> claims =
         [
             new Claim(ClaimTypes.NameIdentifier, match.CallerId),
             new Claim(ClaimTypes.Name, match.CallerId),
             new Claim(CallerIdClaim, match.CallerId),
             new Claim(TenantIdClaim, tenant)
-        ], SchemeName);
+        ];
+        if (match.AllowConfirmNever)
+            claims.Add(new Claim(AllowConfirmNeverClaim, "true"));
+        var identity = new ClaimsIdentity(claims, SchemeName);
 
         return Task.FromResult(AuthenticateResult.Success(
             new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName)));

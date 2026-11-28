@@ -3,6 +3,7 @@ using System.Text.Json;
 using Foragent.Agent.Auth;
 using Foragent.Capabilities;
 using Foragent.Capabilities.BrowserTask;
+using Foragent.Capabilities.Confirmation;
 using Foragent.Capabilities.Forms;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -34,11 +35,16 @@ namespace Foragent.Agent.Mcp;
 /// </remarks>
 [McpServerToolType]
 internal sealed class ForagentTools(
-    BrowserTaskCapability browserTask,
+    IServiceProvider services,
+    IServiceScopeFactory scopeFactory,
     LearnFormSchemaCapability learnFormSchema,
-    ExecuteFormBatchCapability executeFormBatch,
+    HeldRunRegistry heldRuns,
+    HeldRunToken heldRunToken,
     ILogger<ForagentTools> logger)
 {
+    /// <summary>The answer for a <c>requestState</c> that names no live run of this caller's call.</summary>
+    public const string UnknownHeldRunError = "The held run expired or is unknown; start again.";
+
     public const string BrowserTaskName = "browser_task";
     public const string LearnFormSchemaName = "learn_form_schema";
     public const string ExecuteFormBatchName = "execute_form_batch";
@@ -84,8 +90,12 @@ internal sealed class ForagentTools(
         "not how. 'allowedHosts' is REQUIRED and bounds every navigation (spec §7.1): list only the hosts the task " +
         "needs (\"example.com\", \"*.example.com\"); use [\"*\"] only when any host is genuinely acceptable. " +
         "Never put passwords or secrets in 'intent' — pass a 'credentialId' from the foragent://credentials resource. " +
-        "Runs take tens of seconds to minutes. Returns status (done | failed | incomplete), a summary, an optional " +
-        "result value (ask for JSON in the intent if you want structured data), the step count and the URLs visited.")]
+        "Runs take tens of seconds to minutes. Before anything consequential (posting, sending, submitting, deleting) " +
+        "Foragent asks the human to confirm, showing the exact values: call it as an MCP task or from a client that " +
+        "supports elicitation, or that step is not done. Returns status (done | failed | incomplete | rejected | " +
+        "suspended), a summary, an optional result value (ask for JSON in the intent if you want structured data), " +
+        "the step count and the URLs visited. 'rejected' means the human declined or couldn't be asked; 'suspended' " +
+        "means nobody answered in time: call again with the returned sessionRef to resume.")]
     public async Task<CallToolResult> BrowserTaskAsync(
         RequestContext<CallToolRequestParams> request,
         IProgress<ProgressNotificationValue> progress,
@@ -95,24 +105,32 @@ internal sealed class ForagentTools(
         [Description("Optional absolute http(s) URL to start from. Must be inside allowedHosts.")] string? url = null,
         [Description("Optional credential id (never a value) from the foragent://credentials resource.")] string? credentialId = null,
         [Description("Optional tool-call budget for the planner. Default 60, maximum 150.")] int? maxSteps = null,
-        [Description("Optional wall-clock budget in seconds. Default 120, maximum 600.")] int? maxSeconds = null,
+        [Description("Optional wall-clock budget in seconds. Default 120, maximum 600. Time waiting for a confirmation doesn't count.")] int? maxSeconds = null,
+        [Description("'always' (default): ask the human before consequential steps. 'never' skips that, and is honoured only for callers whose key allows it.")]
+        string? confirm = null,
+        [Description("Optional sessionRef from a 'suspended' result, to resume from its saved browser state.")] string? sessionRef = null,
         CancellationToken cancellationToken = default)
     {
         var caller = ClaimsCallerContext.From(request.User);
-        var (input, error) = BrowserTaskInput.Create(intent, allowedHosts, url, credentialId, maxSteps, maxSeconds);
+        var (input, error) = BrowserTaskInput.Create(
+            intent, allowedHosts, url, credentialId, maxSteps, maxSeconds, confirm, sessionRef);
         if (input is null)
             return Error(error!);
+        input = input.WithConfirm(EffectiveConfirm(input.Confirm, caller, BrowserTaskName));
 
         using var scope = BeginCallerScope(caller, BrowserTaskName);
         // Audit (spec §7.4): capability, allowlist, start host, credential id.
         // Not the intent text, which may carry caller data.
         logger.LogInformation(
-            "browser_task for {CallerId}: allowedHosts={AllowedHosts} start={StartHost} credential={CredentialId} budget={MaxSteps}/{MaxSeconds}s",
+            "browser_task for {CallerId}: allowedHosts={AllowedHosts} start={StartHost} credential={CredentialId} budget={MaxSteps}/{MaxSeconds}s confirm={Confirm} resume={Resume}",
             caller.CallerId, input.Allowlist.Patterns, input.Url?.Host, input.CredentialId ?? "(none)",
-            input.MaxSteps, input.MaxSeconds);
+            input.MaxSteps, input.MaxSeconds, input.Confirm, input.SessionRef is not null);
 
-        var outcome = await browserTask.ExecuteAsync(input, new McpTaskInteraction(progress), cancellationToken);
-        return ToResult(outcome);
+        return await RunWithInteractionAsync(
+            request, progress, caller, BrowserTaskName,
+            async (sp, interaction, ct) => ToResult(await sp.GetRequiredService<BrowserTaskCapability>()
+                .ExecuteAsync(input, caller, interaction, ct)),
+            cancellationToken);
     }
 
     [McpServerTool(
@@ -169,7 +187,10 @@ internal sealed class ForagentTools(
         "schema's field names. Pass exactly one of 'schemaRef' (the skillName learn_form_schema returned) or an " +
         "inline 'schema'. 'rows' and 'allowedHosts' are required. Default mode 'abort-on-first' stops at the first " +
         "failed row; 'continue' attempts every row. Reports per-row progress and returns each row's outcome, so a " +
-        "partial batch shows exactly which rows were submitted. Submissions are real and usually irreversible.")]
+        "partial batch shows exactly which rows were submitted. Submissions are real and usually irreversible, so " +
+        "Foragent first asks the human to confirm the batch once (form, first row's values, row count): call it as " +
+        "an MCP task or from a client that supports elicitation. Status 'rejected' (declined, or nobody could be " +
+        "asked) or 'suspended' (nobody answered in time; call again with sessionRef) means no row was submitted.")]
     public async Task<CallToolResult> ExecuteFormBatchAsync(
         RequestContext<CallToolRequestParams> request,
         IProgress<ProgressNotificationValue> progress,
@@ -182,23 +203,163 @@ internal sealed class ForagentTools(
         [Description("'abort-on-first' (default) or 'continue'.")] string? mode = null,
         [Description("Optional CSS selector that appears only after a successful submit; the most reliable success signal.")]
         string? successIndicator = null,
+        [Description("'always' (default): ask the human once before submitting. 'never' skips that, and is honoured only for callers whose key allows it.")]
+        string? confirm = null,
+        [Description("Optional sessionRef from a 'suspended' result, to resume from its saved browser state.")] string? sessionRef = null,
         CancellationToken cancellationToken = default)
     {
         var caller = ClaimsCallerContext.From(request.User);
         var (input, error) = ExecuteFormBatchInput.Create(
-            schemaRef, schema, rows, allowedHosts, credentialId, mode, successIndicator);
+            schemaRef, schema, rows, allowedHosts, credentialId, mode, successIndicator, confirm, sessionRef);
         if (input is null)
             return Error(error!);
+        input = input.WithConfirm(EffectiveConfirm(input.Confirm, caller, ExecuteFormBatchName));
 
         using var scope = BeginCallerScope(caller, ExecuteFormBatchName);
         // Field values are never logged (spec §7.4) — row count only.
         logger.LogInformation(
-            "execute_form_batch for {CallerId}: schema={Schema} rows={RowCount} mode={Mode} allowedHosts={AllowedHosts} credential={CredentialId}",
+            "execute_form_batch for {CallerId}: schema={Schema} rows={RowCount} mode={Mode} allowedHosts={AllowedHosts} credential={CredentialId} confirm={Confirm} resume={Resume}",
             caller.CallerId, input.SchemaRef ?? "(inline)", input.Rows.Count, input.Mode,
-            input.Allowlist.Patterns, input.CredentialId ?? "(none)");
+            input.Allowlist.Patterns, input.CredentialId ?? "(none)", input.Confirm, input.SessionRef is not null);
 
-        var outcome = await executeFormBatch.ExecuteAsync(input, new McpTaskInteraction(progress), cancellationToken);
-        return ToResult(outcome);
+        return await RunWithInteractionAsync(
+            request, progress, caller, ExecuteFormBatchName,
+            async (sp, interaction, ct) => ToResult(await sp.GetRequiredService<ExecuteFormBatchCapability>()
+                .ExecuteAsync(input, caller, interaction, ct)),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// <c>confirm: "never"</c> is honoured only for a caller whose key allows
+    /// it; anyone else is still asked.
+    /// </summary>
+    private ConfirmPolicy EffectiveConfirm(ConfirmPolicy requested, ICallerContext caller, string tool)
+    {
+        if (requested != ConfirmPolicy.Never || caller.AllowConfirmNever)
+            return requested;
+        logger.LogWarning(
+            "{Tool}: {CallerId} asked for confirm=never without permission; confirming anyway", tool, caller.CallerId);
+        return ConfirmPolicy.Always;
+    }
+
+    /// <summary>
+    /// Runs a consequential capability with the interaction its call mode
+    /// allows (<see cref="McpCallMode"/>):
+    /// <list type="bullet">
+    /// <item>Task mode, or a client that can't do MRTR or elicitation: inline.
+    /// Confirmation goes through the task store, or is unavailable.</item>
+    /// <item>A plain call from an MRTR client: the capability runs as a parked
+    /// run (<see cref="HeldRunRegistry"/>) with its own cancellation. When it
+    /// asks, this request ends with <see cref="InputRequiredException"/>, and
+    /// the client's retry delivers the answer to the same run.</item>
+    /// </list>
+    /// Caller cancellation during a round cancels the run; between rounds only
+    /// the confirmation gate's hold timeout applies.
+    /// </summary>
+    private async Task<CallToolResult> RunWithInteractionAsync(
+        RequestContext<CallToolRequestParams> request,
+        IProgress<ProgressNotificationValue> progress,
+        ICallerContext caller,
+        string tool,
+        Func<IServiceProvider, ITaskInteraction, CancellationToken, Task<CallToolResult>> run,
+        CancellationToken cancellationToken)
+    {
+        var canElicit = McpCallMode.ClientCanElicit(request);
+        if (McpCallMode.IsTask(request))
+            return await run(services, McpTaskInteraction.ForTask(progress, request.Server, canElicit, logger), cancellationToken);
+
+        if (!canElicit || !request.Server.IsMrtrSupported)
+            return await run(services, new McpTaskInteraction(progress), cancellationToken);
+
+        var argsHash = HeldRunToken.ArgumentHash(tool, request.Params?.Arguments);
+        HeldRun held;
+        if (request.Params?.RequestState is not { } state)
+        {
+            held = heldRuns.Start(caller.TenantId, argsHash, progress, async (h, ct) =>
+            {
+                // The request's scope ends with the request; the run gets its own.
+                await using var scope = scopeFactory.CreateAsyncScope();
+                return await run(scope.ServiceProvider, McpTaskInteraction.ForHeldRun(h), ct);
+            });
+        }
+        else
+        {
+            var ticket = heldRunToken.Unprotect(state, caller.TenantId, argsHash);
+            var found = ticket is null ? null : heldRuns.Find(ticket.RunId, caller.TenantId);
+            if (ticket is null || found is null)
+            {
+                logger.LogInformation("{Tool}: request state was invalid, expired or for another call; nothing done", tool);
+                return Error(UnknownHeldRunError);
+            }
+            held = found;
+            held.Attach(progress);
+            held.Deliver(ticket.Round, ReadAnswer(request.Params.InputResponses));
+        }
+
+        return await AwaitNextEventAsync(held, cancellationToken);
+    }
+
+    private async Task<CallToolResult> AwaitNextEventAsync(HeldRun held, CancellationToken cancellationToken)
+    {
+        var registration = cancellationToken.Register(static h => ((HeldRun)h!).Cancel(), held);
+        try
+        {
+            while (true)
+            {
+                RunEvent next;
+                try
+                {
+                    next = await held.NextEventAsync(cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Cancel explicitly: the read's own cancellation callback can
+                    // run this catch (and the finally that disposes the
+                    // registration below) before the registration fires.
+                    held.Cancel();
+                    heldRuns.Remove(held);
+                    throw;
+                }
+
+                switch (next)
+                {
+                    case NeedsInput ask when held.IsWaitingOn(ask.Round):
+                        // Unlink first: the run outlives this request.
+                        registration.Dispose();
+                        held.Detach(heldRuns.Now + heldRunToken.Lifetime);
+                        throw new InputRequiredException(
+                            new Dictionary<string, InputRequest>
+                            {
+                                [ConfirmationElicitation.DecisionKey] = InputRequest.ForElicitation(ask.Params)
+                            },
+                            heldRunToken.Protect(new HeldRunTicket(held.RunId, held.TenantId, held.ArgsHash, ask.Round)));
+                    case NeedsInput:
+                        // A question the run already stopped waiting on.
+                        continue;
+                    case Completed done:
+                        heldRuns.Remove(held);
+                        return done.Result;
+                }
+            }
+        }
+        finally
+        {
+            registration.Dispose();
+        }
+    }
+
+    private static ElicitResult? ReadAnswer(IDictionary<string, InputResponse>? responses)
+    {
+        if (responses is null || !responses.TryGetValue(ConfirmationElicitation.DecisionKey, out var response))
+            return null;
+        try
+        {
+            return response.Deserialize(InputResponse.ElicitResultJsonTypeInfo);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private IDisposable? BeginCallerScope(ICallerContext caller, string tool) =>

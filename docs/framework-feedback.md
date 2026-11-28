@@ -858,3 +858,99 @@ streamable HTTP, an in-memory task store, in-process messaging.
   `dotnet run`: tools listed with annotations, the credential catalog
   read, and `browser_task` returned a clean error for the unreachable
   model, with the canary secret absent from output and logs.
+## Step 11 — Confirmation + bounded hold
+
+Foragent now asks the human before a consequential step (spec §5.7 item
+3) and holds the browser context while they answer, within
+`HoldTimeout` and `MaxHeldContexts`, with the storage state saved first
+(§3.5). Nothing here needed a RockBot framework change; the observations
+are about the MCP C# SDK (2.4) and about how the planner loop composes
+with a human wait.
+
+### Framework observations
+
+- **MCP SDK: the built-in MRTR continuation needs a stateful
+  transport.** In 2.4, a handler that calls `ElicitAsync` during a plain
+  call from an MRTR client is suspended and resumed by the SDK
+  (`McpServerImpl.WrapHandlerWithMrtr` keeps `_mrtrContinuations` per
+  server). That path is skipped when the transport is stateless
+  (`HasStatefulTransport`), because each stateless request gets a new
+  server instance. Foragent's server is stateless (like RockBot's
+  ResearchAgent), so it parks the run itself: `HeldRunRegistry` keeps the
+  run going in the background with its own cancellation, the tool throws
+  `InputRequiredException` when the run asks, and the retry's
+  `requestState` (a Data Protection token bound to tenant, tool and
+  arguments) finds the run again. Worth raising upstream: an
+  `IMrtrContinuationStore`, or a documented way to keep continuations in
+  stateless mode with a sticky single replica.
+- **MCP SDK: task-mode elicitation cancels cleanly.** The plan's open
+  risk was that cancelling `ElicitAsync` inside a task (the hold timeout)
+  might leave the task stuck in `input_required`. It doesn't: the task
+  leaves `input_required` and completes with Foragent's `suspended`
+  result. `ConfirmationEndToEndTests.TaskMode_HoldTimeout_IsSuspended`
+  pins it.
+- **MCP SDK: a tool can't tell how it is running.** Same as RockBot's
+  ResearchAgent: there's no API that says "this call runs as a task", so
+  `McpCallMode` repeats the Tasks filter's own test (protocol revision
+  plus the client's tasks opt-in). The end-to-end tests pin both modes,
+  so an SDK change that moves the test fails them. Worth raising
+  upstream: expose the decision on `RequestContext`.
+- **The planner's wall-clock budget must not count a human wait.**
+  `browser_task`'s `maxSeconds` (default 120 s) is a linked cancellation
+  token over the whole function-invoking loop. A 10-minute hold inside a
+  tool call would trip it. The `confirm` tool pauses the budget's
+  `CancellationTokenSource` (`CancelAfter(Infinite)`, then the remaining
+  time) while it waits. A per-tool "this call is waiting on a human, stop
+  the clock" concept would be useful in `RockBotFunctionInvokingChatClient`
+  if RockBot's own agent ever asks mid-loop.
+- **DI scope of a run that outlives its request.** In stateless HTTP the
+  tool's service scope ends with the request. The Tasks extension creates
+  its own execution scope for a task run; Foragent's parked run does the
+  same (`IServiceScopeFactory.CreateAsyncScope`) rather than reuse
+  capabilities resolved from the request.
+
+### Design notes
+
+- **Planner rule first, click-side check second.** The planner calls
+  `confirm(ref, action, summary)` before a consequential click. The
+  `click` tool backs it up: it describes the element (one
+  `EvaluateAsync` on the `aria-ref` locator) and refuses an unapproved
+  click whose accessible name has a consequential verb, or that is the
+  submit control of a `method=post` form. Approvals are one-shot and
+  bound to ref + element name + page, because refs may renumber between
+  snapshots. Removing the click-side check fails five tests in
+  `BrowserTaskConfirmationTests`, so the "no click without approval"
+  property is tested, not assumed.
+- **Masking happens before the request is built.** Typed values are kept
+  in the task state so the human can see what will be posted; password
+  and one-time-code fields (by input type or `autocomplete`) are replaced
+  with `••••` when the `ConfirmationRequest` is built, so a secret never
+  reaches the elicitation, the task store or a log.
+- **The `HeldRunToken` key ring is ephemeral on purpose.** It only has to
+  outlive one hold, and the registry it points into is in memory too, so
+  a restart invalidates both together. This avoids `AddDataProtection`'s
+  persisted key ring (and its container warnings) for a token that is
+  never meant to survive a restart.
+
+### Verification
+
+- 136 tests in `Foragent.Agent.Tests`: capability tests for approve,
+  reject, unavailable, timeout, the click backstop (one-shot approvals,
+  typing invalidates, another element's approval doesn't cover a click,
+  submit-in-POST-form), masking, policy `never`, the prohibited list,
+  `sessionRef` resume and its unknown/expired/other-tenant errors; gate
+  tests for the timeout, the per-pod cap and slot release; and MCP
+  end-to-end tests over real HTTP for task mode, plain MRTR calls (the
+  run parked across requests, no click before the answer), tampered /
+  other-tenant / other-arguments `requestState`, a client without
+  elicitation, `confirm=never` with and without permission, hold
+  timeouts in both modes, and caller cancellation of a parked run.
+- **Found while testing:** cancelling a plain call didn't always cancel
+  its parked run. The request token's callbacks run in reverse order, so
+  the channel read's callback could complete the tool's `catch`/`finally`
+  inline and dispose the "cancel the run" registration before it ran.
+  The catch now cancels the run itself.
+- `Foragent.Browser.Tests` against real Chromium: `DescribeRefAsync` on
+  a POST form (role, name, type, method, autocomplete), a storage-state
+  export seeding a new context with the cookie, and the learn → execute
+  form test now confirming the batch once.

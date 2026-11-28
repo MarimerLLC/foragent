@@ -82,9 +82,16 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
             allowedHosts: ["127.0.0.1"],
             successIndicator: ".thanks");
         Assert.Null(executeError);
-        var executeOutcome = await execute.ExecuteAsync(executeInput!, NullTaskInteraction.Instance, CancellationToken.None);
+        var interaction = new ApprovingInteraction();
+        var executeOutcome = await execute.ExecuteAsync(
+            executeInput!, AnonymousCallerContext.Instance, interaction, CancellationToken.None);
 
         Assert.False(executeOutcome.IsError, executeOutcome.Error);
+        // One confirmation for the batch, before any submission, showing the
+        // first row under the form's own labels.
+        var asked = Assert.Single(interaction.Requests);
+        Assert.Equal(2, asked.RowCount);
+        Assert.Contains(asked.Fields, f => f.Label == "Email" && f.Value == "a@example.com");
         Assert.Equal("done", executeOutcome.Value!.Status);
         Assert.Equal(2, executeOutcome.Value.SuccessCount);
         Assert.Equal(2, submissions.Count);
@@ -104,12 +111,17 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
             NullLogger<LearnFormSchemaCapability>.Instance);
     }
 
-    private ExecuteFormBatchCapability BuildExecute(InMemorySkillStore skills) =>
-        new(
+    private ExecuteFormBatchCapability BuildExecute(InMemorySkillStore skills)
+    {
+        var (gate, store) = BrowserTestConfirmation.Create();
+        return new(
             fixture.Factory,
             new NoCredentialBroker(),
             skills,
+            gate,
+            store,
             NullLogger<ExecuteFormBatchCapability>.Instance);
+    }
 
     private static JsonElement Row(string json)
     {

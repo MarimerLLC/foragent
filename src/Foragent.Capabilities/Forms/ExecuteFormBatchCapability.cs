@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Foragent.Browser;
+using Foragent.Capabilities.Confirmation;
 using Foragent.Credentials;
 using Microsoft.Extensions.Logging;
 using RockBot.Host;
@@ -23,13 +24,26 @@ public sealed class ExecuteFormBatchCapability(
     IBrowserSessionFactory browserFactory,
     ICredentialBroker credentialBroker,
     ISkillStore skillStore,
+    ConfirmationGate confirmationGate,
+    ISessionStateStore sessionStates,
     ILogger<ExecuteFormBatchCapability> logger)
 {
+    public const string ToolName = "execute_form_batch";
+
     public async Task<CapabilityOutcome<FormBatchResult>> ExecuteAsync(
         ExecuteFormBatchInput input,
+        ICallerContext caller,
         ITaskInteraction interaction,
         CancellationToken ct)
     {
+        string? storageState = null;
+        if (input.SessionRef is not null)
+        {
+            storageState = sessionStates.TryGet(caller.TenantId, input.SessionRef);
+            if (storageState is null)
+                return Fail(BrowserTask.BrowserTaskCapability.UnknownSessionRefError);
+        }
+
         if (input.CredentialId is not null)
         {
             try
@@ -64,7 +78,14 @@ public sealed class ExecuteFormBatchCapability(
 
         try
         {
-            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, ct);
+            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, storageState, ct);
+
+            // One confirmation per batch, before anything is submitted: the
+            // first row's values stand for the rest (spec §5.7 item 3).
+            var decision = await confirmationGate.ConfirmAsync(
+                input.Confirm, BuildConfirmation(schema, formUrl, input), session, caller, interaction, ct);
+            if (!decision.IsApproved)
+                return BuildNotConfirmed(input, decision);
 
             for (var i = 0; i < input.Rows.Count; i++)
             {
@@ -135,6 +156,50 @@ public sealed class ExecuteFormBatchCapability(
             Pending: pending,
             Rows: [.. results.Select(r => new FormBatchRowResult(r.Index, StatusText(r.Status), r.Error))],
             Error: batchError);
+    }
+
+    /// <summary>
+    /// The batch's confirmation: the form URL, the submit control, the first
+    /// row's values under their labels (passwords masked) and the row count.
+    /// </summary>
+    internal static ConfirmationRequest BuildConfirmation(FormSchema schema, Uri formUrl, ExecuteFormBatchInput input)
+    {
+        var first = input.Rows[0];
+        var fields = new List<ConfirmationField>();
+        foreach (var field in schema.Fields)
+        {
+            if (field.Type == FormFieldType.Hidden || !first.TryGetValue(field.Name, out var value))
+                continue;
+            fields.Add(ConfirmationField.Create(
+                string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label!,
+                value,
+                mask: field.Type == FormFieldType.Password));
+        }
+
+        var rows = input.Rows.Count;
+        return new ConfirmationRequest(
+            Tool: ToolName,
+            Action: "Submit form",
+            Summary: rows == 1
+                ? $"Submit 1 row to the form at {formUrl.Host}{formUrl.AbsolutePath} (submit control '{schema.SubmitSelector}')."
+                : $"Submit {rows} rows to the form at {formUrl.Host}{formUrl.AbsolutePath} (submit control '{schema.SubmitSelector}'). The values shown are the first row's.",
+            TargetUrl: formUrl,
+            Fields: fields,
+            RowCount: rows);
+    }
+
+    private static FormBatchResult BuildNotConfirmed(ExecuteFormBatchInput input, ConfirmationDecision decision)
+    {
+        var (status, summary) = BrowserTask.BrowserTaskCapability.DescribeEnded(decision.Outcome, "Submit form");
+        return new FormBatchResult(
+            Status: status,
+            Mode: input.Mode == ExecuteFormBatchMode.Continue ? "continue" : "abort-on-first",
+            SuccessCount: 0,
+            FailureCount: 0,
+            Pending: input.Rows.Count,
+            Rows: [],
+            Error: summary,
+            SessionRef: decision.SessionRef);
     }
 
     private static string StatusText(RowStatus status) => status switch
@@ -312,10 +377,13 @@ public sealed class ExecuteFormBatchCapability(
 
 /// <summary>
 /// Outcome of <c>execute_form_batch</c>. <see cref="Status"/> is <c>done</c>
-/// (every row succeeded), <c>partial</c> (some rows submitted) or <c>failed</c>
-/// (none did). <see cref="Pending"/> counts rows never attempted because the
-/// batch aborted. <see cref="Error"/> is set when the batch stopped on a
-/// browser failure; <see cref="Rows"/> still lists every row attempted.
+/// (every row succeeded), <c>partial</c> (some rows submitted), <c>failed</c>
+/// (none did), <c>rejected</c> (the batch wasn't confirmed: declined, or
+/// nobody could be asked) or <c>suspended</c> (nobody answered in time, or the
+/// pod was full; resume with <see cref="SessionRef"/>). <see cref="Pending"/>
+/// counts rows never attempted. <see cref="Error"/> is set when the batch
+/// stopped on a browser failure or wasn't confirmed; <see cref="Rows"/> still
+/// lists every row attempted.
 /// </summary>
 public sealed record FormBatchResult(
     [property: JsonPropertyName("status")] string Status,
@@ -324,7 +392,8 @@ public sealed record FormBatchResult(
     [property: JsonPropertyName("failureCount")] int FailureCount,
     [property: JsonPropertyName("pending")] int Pending,
     [property: JsonPropertyName("rows")] IReadOnlyList<FormBatchRowResult> Rows,
-    [property: JsonPropertyName("error")] string? Error = null);
+    [property: JsonPropertyName("error")] string? Error = null,
+    [property: JsonPropertyName("sessionRef")] string? SessionRef = null);
 
 /// <summary>One attempted row: <c>success</c>, <c>validation-error</c> or <c>failed</c>.</summary>
 public sealed record FormBatchRowResult(

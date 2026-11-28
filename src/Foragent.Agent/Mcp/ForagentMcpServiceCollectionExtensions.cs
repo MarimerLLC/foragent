@@ -1,5 +1,8 @@
 using Foragent.Agent.Auth;
+using Foragent.Capabilities.Confirmation;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol;
@@ -21,6 +24,13 @@ public static class ForagentMcpServiceCollectionExtensions
 
     /// <summary>How long a finished task's result stays retrievable.</summary>
     public static readonly TimeSpan TaskTimeToLive = TimeSpan.FromHours(2);
+
+    /// <summary>
+    /// How much longer than the hold timeout a parked run's token stays
+    /// valid, so a retry that arrives just after a timeout still gets the
+    /// suspended (resumable) result instead of "unknown".
+    /// </summary>
+    public static readonly TimeSpan HeldRunTokenMargin = TimeSpan.FromMinutes(5);
 
     /// <summary>The caller-facing task methods that name a task by id.</summary>
     private static readonly HashSet<string> TaskMethods = new(StringComparer.Ordinal)
@@ -53,6 +63,16 @@ public static class ForagentMcpServiceCollectionExtensions
             new ConfigurationChangeTokenSource<ApiKeyAuthenticationOptions>(
                 ApiKeyAuthenticationHandler.SchemeName, apiKeys));
         services.AddAuthorization();
+
+        // Confirmation hold bounds (spec §3.5), and the parked-run machinery
+        // for plain MRTR calls. The token key ring is ephemeral on purpose:
+        // it only has to outlive a hold, and the registry it points into is
+        // in-memory too, so a restart invalidates both together.
+        services.AddOptions<ContextHoldOptions>().Bind(configuration.GetSection(ContextHoldOptions.SectionName));
+        services.TryAddSingleton<HeldRunRegistry>();
+        services.TryAddSingleton(sp => new HeldRunToken(
+            new EphemeralDataProtectionProvider(sp.GetRequiredService<ILoggerFactory>()),
+            sp.GetRequiredService<IOptions<ContextHoldOptions>>().Value.HoldTimeout + HeldRunTokenMargin));
 
         // Required by TenantScopedMcpTaskStore: ASP.NET only populates the
         // ambient HttpContext when IHttpContextAccessor is registered. Without
@@ -101,7 +121,7 @@ public static class ForagentMcpServiceCollectionExtensions
                 }
                 await next(context, ct);
             }))
-            .WithTasks(scopedStore, t => t.ExecutionModeSelector = _ => McpTaskExecutionMode.Optional)
+            .WithTasks(scopedStore, t => t.ExecutionModeSelector = McpCallMode.Select)
             .WithTools<ForagentTools>(ForagentTools.ToolJsonOptions)
             .WithResources<ForagentResources>();
 

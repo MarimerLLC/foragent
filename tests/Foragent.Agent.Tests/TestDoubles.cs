@@ -1,12 +1,17 @@
 using Foragent.Browser;
 using Foragent.Capabilities;
+using Foragent.Capabilities.Confirmation;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using RockBot.Host;
 
 namespace Foragent.Agent.Tests;
 
 /// <summary>
 /// Records everything a capability reports through <see cref="ITaskInteraction"/>.
+/// Approves every confirmation, so tests about progress aren't stopped by one;
+/// use <see cref="ScriptedTaskInteraction"/> to test confirmation itself.
 /// </summary>
 internal sealed class ProgressCapture : ITaskInteraction
 {
@@ -24,6 +29,79 @@ internal sealed class ProgressCapture : ITaskInteraction
             Reports.Add((message, progress, total));
         return Task.CompletedTask;
     }
+
+    public Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default) =>
+        Task.FromResult(ConfirmationOutcome.Approved);
+}
+
+/// <summary>
+/// Answers confirmations from a script and records every request. By default
+/// it answers <see cref="Outcome"/>; <see cref="Answer"/> overrides that (e.g.
+/// to block until the hold timeout cancels it).
+/// </summary>
+internal sealed class ScriptedTaskInteraction(ConfirmationOutcome outcome = ConfirmationOutcome.Approved) : ITaskInteraction
+{
+    public ConfirmationOutcome Outcome { get; set; } = outcome;
+
+    public Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>>? Answer { get; set; }
+
+    public List<ConfirmationRequest> Requests { get; } = [];
+
+    /// <summary>Snapshot of the page's click log when each confirmation was asked.</summary>
+    public Func<IReadOnlyList<string>>? ActionsProbe { get; set; }
+
+    public List<IReadOnlyList<string>> ActionsWhenAsked { get; } = [];
+
+    public Task ReportProgressAsync(string message, double? progress = null, double? total = null, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    public Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default)
+    {
+        lock (Requests)
+            Requests.Add(request);
+        if (ActionsProbe is not null)
+            ActionsWhenAsked.Add([.. ActionsProbe()]);
+        return Answer is not null ? Answer(request, cancellationToken) : Task.FromResult(Outcome);
+    }
+
+    /// <summary>An answer that never comes: waits until cancelled (the hold timeout).</summary>
+    public static async Task<ConfirmationOutcome> NeverAnswer(ConfirmationRequest request, CancellationToken ct)
+    {
+        await Task.Delay(Timeout.Infinite, ct);
+        return ConfirmationOutcome.Approved;
+    }
+}
+
+/// <summary>Builds the confirmation gate and its singletons for capability tests.</summary>
+internal static class TestConfirmation
+{
+    public static (ConfirmationGate Gate, ContextHoldGate Holds, InMemorySessionStateStore Store) Create(
+        TimeSpan? holdTimeout = null, int maxHeldContexts = 4, TimeSpan? sessionLifetime = null, TimeProvider? time = null)
+    {
+        var options = Options.Create(new ContextHoldOptions
+        {
+            HoldTimeout = holdTimeout ?? TimeSpan.FromMinutes(10),
+            MaxHeldContexts = maxHeldContexts,
+            SessionStateLifetime = sessionLifetime ?? TimeSpan.FromHours(1),
+        });
+        var holds = new ContextHoldGate(options);
+        var store = new InMemorySessionStateStore(options, time);
+        return (new ConfirmationGate(holds, store, options, NullLogger<ConfirmationGate>.Instance), holds, store);
+    }
+}
+
+/// <summary>A caller context with explicit ids, for tenant-scoping tests.</summary>
+internal sealed record TestCaller(string CallerId, string TenantId, bool AllowConfirmNever = false) : ICallerContext
+{
+    public static TestCaller Default { get; } = new("test-caller", "test-tenant");
+}
+
+/// <summary>A clock tests move by hand.</summary>
+internal sealed class ManualTimeProvider : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = new(2026, 11, 28, 12, 0, 0, TimeSpan.Zero);
+
+    public override DateTimeOffset GetUtcNow() => Now;
 }
 
 internal sealed class StubBrowserSessionFactory : IBrowserSessionFactory
@@ -34,15 +112,22 @@ internal sealed class StubBrowserSessionFactory : IBrowserSessionFactory
     public int SessionsCreated { get; private set; }
     public int SessionsDisposed { get; private set; }
 
-    public Task<IBrowserSession> CreateSessionAsync(CancellationToken ct = default)
-    {
-        SessionsCreated++;
-        return Task.FromResult<IBrowserSession>(new StubSession(this));
-    }
+    /// <summary>The storage state each session was created with (null for a fresh one).</summary>
+    public List<string?> StorageStates { get; } = [];
 
-    public Task<IBrowserSession> CreateSessionAsync(Func<Uri, bool> allowedHost, CancellationToken ct = default)
+    /// <summary>What every session's export returns.</summary>
+    public string ExportedState { get; set; } = """{"cookies":[{"name":"sid","value":"stub"}],"origins":[]}""";
+
+    public Task<IBrowserSession> CreateSessionAsync(CancellationToken ct = default) =>
+        CreateSessionAsync(_ => true, null, ct);
+
+    public Task<IBrowserSession> CreateSessionAsync(Func<Uri, bool> allowedHost, CancellationToken ct = default) =>
+        CreateSessionAsync(allowedHost, null, ct);
+
+    public Task<IBrowserSession> CreateSessionAsync(Func<Uri, bool> allowedHost, string? storageState, CancellationToken ct = default)
     {
         SessionsCreated++;
+        StorageStates.Add(storageState);
         return Task.FromResult<IBrowserSession>(new StubSession(this));
     }
 
@@ -53,6 +138,9 @@ internal sealed class StubBrowserSessionFactory : IBrowserSessionFactory
 
         public Task<IBrowserAgentPage> OpenAgentPageAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("StubBrowserSessionFactory does not expose an agent page; test BrowserTaskCapability with a dedicated fake.");
+
+        public Task<string> ExportStorageStateAsync(CancellationToken ct = default) =>
+            Task.FromResult(owner.ExportedState);
 
         public ValueTask DisposeAsync()
         {

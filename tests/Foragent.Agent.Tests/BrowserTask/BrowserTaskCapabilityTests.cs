@@ -262,11 +262,15 @@ public class BrowserTaskCapabilityTests
         string? credentialId = null,
         int? maxSteps = null,
         ITaskInteraction? interaction = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? confirm = null,
+        string? sessionRef = null,
+        ICallerContext? caller = null)
     {
-        var (input, error) = BrowserTaskInput.Create(intent, allowedHosts, url, credentialId, maxSteps);
+        var (input, error) = BrowserTaskInput.Create(
+            intent, allowedHosts, url, credentialId, maxSteps, confirm: confirm, sessionRef: sessionRef);
         Assert.Null(error);
-        return capability.ExecuteAsync(input!, interaction ?? NullTaskInteraction.Instance, ct);
+        return capability.ExecuteAsync(input!, caller ?? TestCaller.Default, interaction ?? NullTaskInteraction.Instance, ct);
     }
 
     private static (BrowserTaskCapability Capability, FakeBrowserAgentPage Page, FakeAgentBrowserSessionFactory Factory) Build(
@@ -285,6 +289,20 @@ public class BrowserTaskCapabilityTests
         FakeLongTermMemory Memory) BuildFull(
             FakeSkillStore skillStore,
             FakeLongTermMemory memory,
+            params ChatResponse[] script) =>
+        BuildFull(skillStore, memory, TestConfirmation.Create(), script);
+
+    internal static (
+        BrowserTaskCapability Capability,
+        FakeBrowserAgentPage Page,
+        FakeAgentBrowserSessionFactory Factory,
+        ScriptedChatClient Scripted,
+        FakeSkillStore Skills,
+        FakeLongTermMemory Memory) BuildFull(
+            FakeSkillStore skillStore,
+            FakeLongTermMemory memory,
+            (Capabilities.Confirmation.ConfirmationGate Gate, Capabilities.Confirmation.ContextHoldGate Holds,
+                Capabilities.Confirmation.InMemorySessionStateStore Store) confirmation,
             params ChatResponse[] script)
     {
         var page = new FakeBrowserAgentPage();
@@ -307,6 +325,8 @@ public class BrowserTaskCapabilityTests
             broker,
             priming,
             skillStore,
+            confirmation.Gate,
+            confirmation.Store,
             NullLogger<BrowserTaskCapability>.Instance);
 
         return (capability, page, factory, scripted, skillStore, memory);
