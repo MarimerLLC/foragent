@@ -1,8 +1,8 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Foragent.Browser;
 using Foragent.Credentials;
 using Microsoft.Extensions.Logging;
-using RockBot.A2A;
 using RockBot.Host;
 
 namespace Foragent.Capabilities.Forms;
@@ -10,8 +10,8 @@ namespace Foragent.Capabilities.Forms;
 /// <summary>
 /// Phase-3 of the learn → review → execute flow (spec §5.5). Submits a batch
 /// of rows against a previously-learned <see cref="FormSchema"/>, either
-/// inline or fetched from <see cref="ISkillStore"/> by name. Streams per-row
-/// <see cref="AgentTaskStatusUpdate"/>s while running.
+/// inline or fetched from <see cref="ISkillStore"/> by name. Reports per-row
+/// progress (with each row's outcome) through <see cref="ITaskInteraction"/>.
 ///
 /// Default mode is <c>abort-on-first</c> (spec open-question #8 resolution):
 /// a row failure halts the batch, since continuing past a failure on a
@@ -23,39 +23,22 @@ public sealed class ExecuteFormBatchCapability(
     IBrowserSessionFactory browserFactory,
     ICredentialBroker credentialBroker,
     ISkillStore skillStore,
-    ILogger<ExecuteFormBatchCapability> logger) : ICapability
+    ILogger<ExecuteFormBatchCapability> logger)
 {
-    public static AgentSkill SkillDefinition { get; } = new()
+    public async Task<CapabilityOutcome<FormBatchResult>> ExecuteAsync(
+        ExecuteFormBatchInput input,
+        ITaskInteraction interaction,
+        CancellationToken ct)
     {
-        Id = "execute-form-batch",
-        Name = "Execute Form Batch",
-        Description = "Submit a batch of rows against a learned form schema. "
-            + "PASS INPUT AS AN A2A DATA PART (a structured JSON object), not as prose inside the text message. "
-            + "When calling via RockBot's invoke_agent, populate the 'data' parameter with this object — the multi-row shape doesn't fit in plain text. "
-            + "Fields: {\"schemaRef\":\"sites/host/forms/name\" OR \"schema\":{...FormSchema...},\"rows\":[{fieldName:value,...}],\"allowedHosts\":[\"host\"],\"credentialId\":\"optional\",\"mode\":\"abort-on-first\"|\"continue\",\"successIndicator\":\"optional CSS selector\"}. "
-            + "'rows', 'allowedHosts', and exactly one of 'schemaRef'/'schema' are REQUIRED. "
-            + "Streams per-row progress. Default mode aborts on first failure."
-    };
-
-    public string SkillId => SkillDefinition.Id;
-    public AgentSkill Skill => SkillDefinition;
-
-    public async Task<AgentTaskResult> ExecuteAsync(AgentTaskRequest request, AgentTaskContext context)
-    {
-        var ct = context.MessageContext.CancellationToken;
-        var input = ExecuteFormBatchInput.Parse(request);
-        if (input.Error is not null)
-            return CapabilityResult.Error(request, input.Error);
-
-        if (!string.IsNullOrWhiteSpace(input.CredentialId))
+        if (input.CredentialId is not null)
         {
             try
             {
-                _ = await credentialBroker.ResolveAsync(input.CredentialId!, ct);
+                _ = await credentialBroker.ResolveAsync(input.CredentialId, ct);
             }
             catch (CredentialNotFoundException ex)
             {
-                return CapabilityResult.Error(request, $"Credential '{ex.CredentialId}' is not configured.");
+                return Fail($"Credential '{ex.CredentialId}' is not configured.");
             }
         }
 
@@ -66,18 +49,18 @@ public sealed class ExecuteFormBatchCapability(
         }
         catch (Exception ex)
         {
-            return CapabilityResult.Error(request, ex.Message);
+            return Fail(ex.Message);
         }
 
         if (!Uri.TryCreate(schema.Url, UriKind.Absolute, out var formUrl))
-            return CapabilityResult.Error(request, $"Schema URL '{schema.Url}' is not a valid absolute URL.");
-        if (!input.Allowlist!.IsAllowed(formUrl))
-            return CapabilityResult.Error(request, $"Schema URL host '{formUrl.Host}' is not in the allowlist.");
+            return Fail($"Schema URL '{schema.Url}' is not a valid absolute URL.");
+        if (!input.Allowlist.IsAllowed(formUrl))
+            return Fail($"Schema URL host '{formUrl.Host}' is not in the allowlist.");
         if (string.IsNullOrWhiteSpace(schema.SubmitSelector))
-            return CapabilityResult.Error(request, "Schema does not specify a submit selector — cannot submit without it.");
+            return Fail("Schema does not specify a submit selector — cannot submit without it.");
 
-        var results = new List<RowResult>(input.Rows!.Count);
-        var submittedAny = false;
+        var results = new List<RowResult>(input.Rows.Count);
+        string? batchError = null;
 
         try
         {
@@ -88,12 +71,16 @@ public sealed class ExecuteFormBatchCapability(
                 ct.ThrowIfCancellationRequested();
                 var row = input.Rows[i];
 
-                await PublishProgressAsync(context, request, $"Submitting row {i + 1} of {input.Rows.Count}...", ct);
+                await interaction.ReportProgressAsync(
+                    $"Submitting row {i + 1} of {input.Rows.Count}", i + 0.5, input.Rows.Count, ct);
 
                 var rowResult = await SubmitRowAsync(session, schema, row, input.SuccessIndicator, i, ct);
                 results.Add(rowResult);
-                if (rowResult.Status == RowStatus.Success)
-                    submittedAny = true;
+
+                // Partial results ride on the progress stream: a caller that
+                // loses the final result still knows which rows went through.
+                await interaction.ReportProgressAsync(
+                    $"Row {i + 1} of {input.Rows.Count}: {StatusText(rowResult.Status)}", i + 1, input.Rows.Count, ct);
 
                 if (rowResult.Status != RowStatus.Success && input.Mode == ExecuteFormBatchMode.AbortOnFirst)
                 {
@@ -105,49 +92,60 @@ public sealed class ExecuteFormBatchCapability(
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            // A cancelled caller won't receive a result, but submissions can't
+            // be undone: leave the operator a record of which rows went
+            // through, so a retry doesn't submit them twice.
+            logger.LogWarning(
+                "execute_form_batch cancelled after {Attempted} of {Total} row(s); submitted rows: [{Submitted}]",
+                results.Count, input.Rows.Count,
+                string.Join(",", results.Where(r => r.Status == RowStatus.Success).Select(r => r.Index)));
             throw;
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "execute-form-batch failed outside the row loop after {Count} row(s)", results.Count);
-            return CapabilityResult.Error(request, $"Batch failed: {ex.Message}");
+            // Keep the rows already attempted in the result: a caller that
+            // retries everything would otherwise submit them twice.
+            logger.LogWarning(ex, "execute_form_batch failed outside the row loop after {Count} row(s)", results.Count);
+            batchError = $"Batch stopped after {results.Count} of {input.Rows.Count} row(s): {ex.Message}";
         }
 
+        return BuildResult(input, results, batchError);
+    }
+
+    private static FormBatchResult BuildResult(
+        ExecuteFormBatchInput input, IReadOnlyList<RowResult> results, string? batchError)
+    {
         var successCount = results.Count(r => r.Status == RowStatus.Success);
         var failureCount = results.Count(r => r.Status != RowStatus.Success);
         var pending = input.Rows.Count - results.Count;
 
         string status;
-        if (failureCount == 0 && pending == 0)
+        if (failureCount == 0 && pending == 0 && batchError is null)
             status = "done";
-        else if (submittedAny)
+        else if (successCount > 0)
             status = "partial";
         else
             status = "failed";
 
-        var payload = new
-        {
-            status,
-            mode = input.Mode == ExecuteFormBatchMode.Continue ? "continue" : "abort-on-first",
-            successCount,
-            failureCount,
-            pending,
-            rows = results.Select(r => new
-            {
-                index = r.Index,
-                status = r.Status switch
-                {
-                    RowStatus.Success => "success",
-                    RowStatus.ValidationError => "validation-error",
-                    _ => "failed"
-                },
-                error = r.Error
-            }).ToArray()
-        };
-        return CapabilityResult.Completed(
-            request,
-            JsonSerializer.Serialize(payload, FormSchema.SerializerOptions));
+        return new FormBatchResult(
+            Status: status,
+            Mode: input.Mode == ExecuteFormBatchMode.Continue ? "continue" : "abort-on-first",
+            SuccessCount: successCount,
+            FailureCount: failureCount,
+            Pending: pending,
+            Rows: [.. results.Select(r => new FormBatchRowResult(r.Index, StatusText(r.Status), r.Error))],
+            Error: batchError);
     }
+
+    private static string StatusText(RowStatus status) => status switch
+    {
+        RowStatus.Success => "success",
+        RowStatus.ValidationError => "validation-error",
+        _ => "failed"
+    };
+
+    private static CapabilityOutcome<FormBatchResult> Fail(string error) =>
+        CapabilityOutcome<FormBatchResult>.Fail(error);
 
     private async Task<FormSchema> ResolveSchemaAsync(ExecuteFormBatchInput input)
     {
@@ -157,7 +155,7 @@ public sealed class ExecuteFormBatchCapability(
         var content = await skillStore.GetResourceAsync(input.SchemaRef!, "schema.json");
         if (content is null)
             throw new InvalidOperationException(
-                $"No schema.json resource found for skill '{input.SchemaRef}'. Run learn-form-schema first.");
+                $"No schema.json resource found for skill '{input.SchemaRef}'. Run learn_form_schema first.");
 
         try
         {
@@ -302,20 +300,6 @@ public sealed class ExecuteFormBatchCapability(
         || value.Equals("on", StringComparison.OrdinalIgnoreCase)
         || value.Equals("yes", StringComparison.OrdinalIgnoreCase);
 
-    private static Task PublishProgressAsync(
-        AgentTaskContext context, AgentTaskRequest request, string message, CancellationToken ct) =>
-        context.PublishStatus(new AgentTaskStatusUpdate
-        {
-            TaskId = request.TaskId,
-            ContextId = request.ContextId,
-            State = AgentTaskState.Working,
-            Message = new AgentMessage
-            {
-                Role = "agent",
-                Parts = [new AgentMessagePart { Kind = "text", Text = message }]
-            }
-        }, ct);
-
     private enum RowStatus
     {
         Success,
@@ -325,3 +309,25 @@ public sealed class ExecuteFormBatchCapability(
 
     private sealed record RowResult(int Index, RowStatus Status, string? Error);
 }
+
+/// <summary>
+/// Outcome of <c>execute_form_batch</c>. <see cref="Status"/> is <c>done</c>
+/// (every row succeeded), <c>partial</c> (some rows submitted) or <c>failed</c>
+/// (none did). <see cref="Pending"/> counts rows never attempted because the
+/// batch aborted. <see cref="Error"/> is set when the batch stopped on a
+/// browser failure; <see cref="Rows"/> still lists every row attempted.
+/// </summary>
+public sealed record FormBatchResult(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("successCount")] int SuccessCount,
+    [property: JsonPropertyName("failureCount")] int FailureCount,
+    [property: JsonPropertyName("pending")] int Pending,
+    [property: JsonPropertyName("rows")] IReadOnlyList<FormBatchRowResult> Rows,
+    [property: JsonPropertyName("error")] string? Error = null);
+
+/// <summary>One attempted row: <c>success</c>, <c>validation-error</c> or <c>failed</c>.</summary>
+public sealed record FormBatchRowResult(
+    [property: JsonPropertyName("index")] int Index,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("error")] string? Error);

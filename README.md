@@ -1,14 +1,14 @@
 # Foragent
 
-> ⚠️ **Alpha quality — APIs will change without notice.** v0.2 has shipped
-> end-to-end but the project is still pre-1.0 and is not yet publishing
-> NuGet or Docker artifacts.
+> ⚠️ **Alpha quality — APIs will change without notice.** Foragent is
+> implementing spec v0.3 (MCP transport) and is still pre-1.0; it is not
+> yet publishing NuGet or Docker artifacts.
 
-**Foragent** is an A2A-native browser agent for .NET. It exposes browser
-automation capabilities over the
-[Agent2Agent (A2A) protocol](https://google.github.io/A2A/) so other
-agents can delegate browser work rather than reasoning about DOM
-selectors, login flows, or session management themselves.
+**Foragent** is a self-hosted browser agent for .NET, served as an
+[MCP](https://modelcontextprotocol.io) server. It exposes task-level
+browser tools so other agents — RockBot, Claude Code, any MCP client —
+can delegate browser work rather than reasoning about DOM selectors,
+login flows, or session management themselves.
 
 Foragent is built on the [RockBot framework](https://github.com/MarimerLLC/rockbot)
 and uses [Microsoft.Playwright](https://playwright.dev/dotnet/) for browser
@@ -22,7 +22,8 @@ Project site: [foragent.dev](https://foragent.dev)
 
 ## What Foragent does
 
-- Accepts browser tasks from other agents via A2A (RabbitMQ or HTTP)
+- Accepts browser tasks over MCP (streamable HTTP), as plain calls or
+  as long-running MCP tasks with progress notifications
 - Executes tasks in a real browser (Chromium via Playwright) with
   LLM-in-the-loop planning over ref-annotated aria snapshots
 - Manages one shared browser per process with a fresh `BrowserContext`
@@ -32,19 +33,24 @@ Project site: [foragent.dev](https://foragent.dev)
 - Learns from successful tasks: persists reusable site skills and
   form schemas, consolidated by a daily dream pass
 
-Advertised capabilities today:
+Tools today:
 
-- `browser-task` — LLM-planned multi-step browser work under a host
+- `browser_task` — LLM-planned multi-step browser work under a host
   allowlist
-- `learn-form-schema` — scan a form and persist a typed schema
-- `execute-form-batch` — submit a batch of rows against a learned
+- `learn_form_schema` — scan a form (without submitting) and persist a
+  typed schema
+- `execute_form_batch` — submit a batch of rows against a learned
   schema
+
+Plus resources for the credential-id catalog (`foragent://credentials`)
+and learned site knowledge (`foragent://skills`).
 
 See [docs/capabilities.md](docs/capabilities.md) for the full contract.
 
 ## What Foragent is not
 
-- Not a Playwright MCP server (Microsoft already ships one)
+- Not a Playwright MCP server (Microsoft already ships one) — its tools
+  are task-level; clicks and aria snapshots stay inside Foragent
 - Not a test automation framework
 - Not a general browser orchestration platform
 
@@ -56,13 +62,17 @@ The fastest path is the end-to-end dev harness at the repo root:
 docker compose up --build
 ```
 
-That brings up RabbitMQ, Foragent (HTTP A2A on `http://localhost:5210`),
-and a RockBot agent seeded to know about Foragent as an A2A peer. The
-agent-card is published at
-`http://localhost:5210/.well-known/agent-card.json`; the authenticated
-JSON-RPC endpoint is `POST http://localhost:5210/` with header
-`X-Api-Key: rockbot-calls-foragent`. A curl-based smoke test is at the
-top of `docker-compose.yml`.
+That brings up Foragent (MCP at `http://localhost:5210/mcp`, header
+`X-Api-Key: rockbot-calls-foragent`) and a RockBot agent with Foragent
+registered as an MCP server, plus RockBot's Blazor UI at
+`http://localhost:8080`. To talk to Foragent directly:
+
+```bash
+FORAGENT_API_KEY=rockbot-calls-foragent \
+  dotnet run --project samples/Foragent.Sample.Console -- http://localhost:5210/mcp
+```
+
+A curl-based smoke test is at the top of `docker-compose.yml`.
 
 For local builds without Docker:
 
@@ -73,16 +83,16 @@ dotnet test  --configuration Release
 ```
 
 Target framework is **.NET 10**. Foragent requires an LLM — configure
-`ForagentLlm:Endpoint`, `ModelId`, and `ApiKey` (see
-[docs/architecture.md](docs/architecture.md) for the full configuration
-surface).
+`ForagentLlm:Endpoint`, `ModelId`, and `ApiKey` — and at least one API
+key for callers (`ApiKeys:{key}:CallerId`). `dotnet run --project
+src/Foragent.Agent` serves MCP at `http://localhost:5203/mcp`.
 
 ## Documentation
 
 - [Specification](docs/foragent-specification.md) — the governing
-  design document (v0.2)
+  design document (v0.3)
 - [Architecture](docs/architecture.md) — how the pieces fit together
-- [Capabilities](docs/capabilities.md) — what Foragent exposes over A2A
+- [Capabilities](docs/capabilities.md) — the MCP tools and resources
 - [Credentials](docs/credentials.md) — how credentials are modeled and
   resolved
 

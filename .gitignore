@@ -423,3 +423,6 @@ test-results/
 
 # Local configuration overrides
 *.local.json
+
+# Claude Code working plans
+.claude/plans/

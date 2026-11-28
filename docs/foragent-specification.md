@@ -1,15 +1,23 @@
 # Foragent — Project Specification
 
-> **Status:** Governing specification, v0.2.
-> **Date:** April 2026
+> **Status:** Governing specification, v0.3.
+> **Date:** November 2026 (v0.2: April 2026, archived at `docs/archive/foragent-specification-v0.2.md`)
 > **Author:** Rocky Lhotka, Marimer LLC
 > **Repository:** https://github.com/MarimerLLC/foragent
+
+**What changed in v0.3** (MarimerLLC/foragent#16): Foragent is served as
+an **MCP server** instead of an A2A agent (§3.3), keeping the task-level
+tools; the browser becomes **interactive** — a human can take over for a
+login, captcha or 2FA step in Foragent's own browser (§5.7, §6.6), and
+Foragent confirms consequential steps itself before taking them (§5.7);
+and the "no held contexts across human waits" rule (Appendix A #20)
+becomes a **bounded hold** (§3.5).
 
 ---
 
 ## 1. Summary
 
-**Foragent** is an A2A-native, self-hosted **agentic browser agent** for
+**Foragent** is an MCP-native, self-hosted **agentic browser agent** for
 .NET. Callers delegate free-form browser intent to Foragent — "submit
 these rows to this form," "post this content on this site," "extract
 this data from these pages" — and Foragent plans and drives the browser
@@ -20,11 +28,11 @@ do not reason about DOM, selectors, session state, or 2FA.
 Foragent is built on the **RockBot framework** (the NuGet packages
 maintained at https://github.com/MarimerLLC/rockbot) and uses the
 official **Microsoft.Playwright** NuGet package for browser automation,
-driven directly in-process (no MCP sidecar, no Stagehand port — see
-Appendix A decision #16). It is the second consumer of the RockBot
+driven directly in-process (no Playwright MCP sidecar, no Stagehand port —
+see Appendix A decision #16). It is the second consumer of the RockBot
 framework, after the RockBot personal agent itself.
 
-Foragent's product is **one generalist capability** (`browser-task`)
+Foragent's product is **one generalist capability** (`browser_task`)
 that handles the long tail of browser work, complemented by a small set
 of narrow fast-path specialists where a structured typed interface pays
 for itself. Site-specific code is the exception, not the scaling path
@@ -56,8 +64,8 @@ Agents that need to interact with the web today have several poor options:
    forces every retry loop through expensive reasoning tiers, and creates
    a much wider blast radius for prompt-injection attacks.
 
-There is a gap in the ecosystem for a **self-hosted, .NET-native, A2A-native
-browser agent** that operates at the right abstraction level (task-level
+There is a gap in the ecosystem for a **self-hosted, .NET-native browser
+agent that any MCP client can call** and that operates at the right abstraction level (task-level
 capabilities, not raw browser primitives) while handling credentials,
 sessions, retries, and 2FA properly.
 
@@ -70,31 +78,39 @@ Foragent fills that gap.
 ### 3.1 High-level shape
 
 ```
-┌─────────────────────┐    A2A     ┌──────────────────────────────────┐
-│ Calling agent       │◄─────────►│ Foragent                         │
-│ (e.g. RockBot user  │            │  ┌────────────────────────────┐  │
-│  agent)             │            │  │ Microsoft.Playwright NuGet │  │
-└─────────────────────┘            │  └─────────────┬──────────────┘  │
-                                   │                ▼                 │
-                                   │  ┌────────────────────────────┐  │
-                                   │  │ Chromium (subprocess)      │  │
-                                   │  └────────────────────────────┘  │
-                                   └──────────────────────────────────┘
-                                            │
-                                            ▼
-                                   ┌──────────────────┐
-                                   │ Credential broker│
-                                   │ (pluggable: k8s  │
-                                   │  secrets, Vault, │
-                                   │  Azure KV, etc.) │
-                                   └──────────────────┘
+┌─────────────────────┐  MCP (streamable  ┌──────────────────────────────────┐
+│ Calling agent       │  HTTP, /mcp)      │ Foragent                         │
+│ (RockBot, Claude    │◄────────────────►│  tools: browser_task,            │
+│  Code, aggregator…) │  tools/call,      │   learn_form_schema,             │
+└──────────┬──────────┘  tasks, progress, │   execute_form_batch             │
+           │             elicitation      │  ┌────────────────────────────┐  │
+           │                              │  │ Microsoft.Playwright NuGet │  │
+           │ takeover URL                 │  └─────────────┬──────────────┘  │
+           ▼ (URL elicitation)            │                ▼                 │
+┌─────────────────────┐   live view /    │  ┌────────────────────────────┐  │
+│ Human, in a browser │◄────────────────►│  │ Chromium (subprocess)      │  │
+│                     │   input (§5.7)    │  └────────────────────────────┘  │
+└─────────────────────┘                   └──────────────────────────────────┘
+                                                   │
+                                                   ▼
+                                          ┌──────────────────┐
+                                          │ Credential broker│
+                                          │ (pluggable: k8s  │
+                                          │  secrets, Vault, │
+                                          │  Azure KV, etc.) │
+                                          └──────────────────┘
 ```
 
-A calling agent (any A2A client; RockBot is the first one) sends an A2A
-task to Foragent. Foragent's agent loop interprets the task, spins up an
+A calling agent (any MCP client; RockBot is the first one) calls one of
+Foragent's tools. Foragent's planner interprets the call, spins up an
 isolated browser context, executes the work using Microsoft.Playwright,
-and returns results. Credentials are resolved by reference through a
-pluggable broker — the calling agent never sees credential values.
+and returns a structured result. Long calls run as MCP tasks with
+progress notifications. Credentials are resolved by reference through a
+pluggable broker — the calling agent never sees credential values. When
+a step needs a human (a login, captcha or 2FA challenge, or approval of
+a consequential action), Foragent asks through MCP elicitation; for a
+takeover, the elicitation is a URL to a live view of Foragent's own
+browser, so the human's password never passes through the caller.
 
 ### 3.2 Why a dedicated agent rather than direct MCP usage
 
@@ -113,27 +129,48 @@ pluggable broker — the calling agent never sees credential values.
   human-in-the-loop 2FA.
 
 **Chosen approach:** A dedicated browser agent that owns the "how" of
-browser automation, exposing task-level capabilities ("post-to-social,"
-"extract-structured-data") via A2A. The calling agent reasons about
-*what* it wants done; Foragent reasons about *how* to do it.
+browser automation, exposing task-level tools ("do this browser task,"
+"learn this form," "submit these rows") to its callers. The calling agent
+reasons about *what* it wants done; Foragent reasons about *how* to do
+it.
 
-### 3.3 Why A2A rather than additional MCP layers
+This still holds in v0.3. Foragent is served over MCP (§3.3), but it is
+**not** a Playwright MCP server: the tools stay task-level, and the page
+loop, aria snapshots and credentials stay inside Foragent. Only the
+transport changed.
 
-The A2A protocol gives us several things MCP doesn't:
+### 3.3 Why MCP (and why no longer A2A)
 
-1. **Task lifecycle** — submitted, working, input-required, completed.
-   Browser tasks routinely take 30+ seconds with retries; a transactional
-   request/response model is the wrong shape.
-2. **Negotiation** — Foragent can push back ("I can't find a Bluesky
-   credential for you, want me to try Mastodon instead?") rather than
-   simply succeeding or failing.
-3. **Asynchronous progress updates** — "logged in, navigating to compose,
-   waiting for editor to load."
-4. **input-required state** — solves 2FA cleanly. Foragent hits a
-   challenge, transitions task to input-required, calling agent (or its
-   human) provides the code, Foragent resumes.
-5. **Capability advertisement via agent cards** — Foragent publishes
-   what it can do at the right level of abstraction.
+v0.1–v0.2 chose A2A because it offered things MCP then lacked. Each of
+those reasons now has an MCP equivalent:
+
+| v0.2 reason for A2A | MCP equivalent |
+|---|---|
+| Task lifecycle for long-running jobs | MCP tasks (the Tasks extension): a call runs in the background and the caller polls or is notified. RockBot runs them as background tasks. |
+| Asynchronous progress updates | Progress notifications on the call's progress token. |
+| `input-required` for 2FA (§6.6) | Elicitation: form mode for a confirmation, URL mode for a takeover; MRTR for plain calls. RockBot renders elicitations as user forms. |
+| Negotiation ("no Bluesky credential — try Mastodon?") | A structured tool result or an elicitation. |
+| Capability advertisement via agent cards | `tools/list` with input/output schemas and annotations; the credential-id catalog (§6.4) as an MCP resource. |
+| Tenant identity (open question #5) | MCP authorization: an API key now, MCP OAuth later (§7.5). |
+
+MCP also brings two things A2A didn't:
+
+- **A richer caller.** RockBot's MCP bridge has lazy typed tools,
+  elicitation hand-back, background tasks, resource watches, argument
+  guards and a consequential-action gate. Its A2A path has none of these.
+- **More callers.** Claude Code, the MCP aggregator and any other MCP
+  client can use Foragent without a bespoke integration.
+
+**Annotations drive the caller's gate.** RockBot's bridge treats every
+tool without `readOnlyHint: true` as side-effecting and routes it through
+its consequential-action gate. So `browser_task` and `execute_form_batch`
+are annotated `readOnlyHint: false, destructiveHint: true`, and only
+`learn_form_schema`, which navigates and scans but never submits, claims
+`readOnlyHint: true`.
+
+**A2A is dropped**, not kept alongside. One transport means one surface
+to secure and test. RockBot's A2A path keeps its live coverage through
+SocialAgent, so nothing is lost there.
 
 ### 3.4 Why Microsoft.Playwright (NuGet) rather than a separate Playwright MCP container
 
@@ -159,7 +196,7 @@ as the base image. The agent process calls Microsoft.Playwright directly.
 ### 3.5 Browser instance model
 
 - **One shared browser instance per Foragent process**, with a fresh
-  `BrowserContext` per A2A task.
+  `BrowserContext` per tool call.
 - Browser contexts are isolated: each gets its own cookies, storage,
   cache, and origin. Cross-task contamination is impossible.
 - Contexts are disposed aggressively when tasks complete.
@@ -167,15 +204,35 @@ as the base image. The agent process calls Microsoft.Playwright directly.
   exported, persisted as a credential-class secret via the broker, and
   re-imported on subsequent tasks.
 
+**Bounded hold (v0.3, replaces decision #20).** A takeover (§6.6) or a
+confirmation (§5.7) means holding a `BrowserContext` open while a human
+responds. That is allowed, within bounds:
+
+- **Hold timeout.** A context waits at most `HoldTimeout` (default 10
+  minutes, configurable). On timeout the task fails with a *resumable*
+  result rather than a bare error.
+- **State saved first.** Before waiting, Foragent exports the context's
+  `storageState`, so a context that times out or is evicted can be
+  resumed from it by a later call.
+- **Cap per pod.** At most `MaxHeldContexts` contexts are held at once
+  (Chromium memory, §3.6). A hold over the cap is refused with the same
+  resumable result.
+- **Short waits only.** The bounded hold covers in-task waits of minutes.
+  Learn → review → execute (§5.5) stays as separate tool calls, because
+  a review can take days.
+
 ### 3.6 Concurrency
 
-- Foragent processes one A2A task at a time per pod by default.
-- Horizontal scaling via KEDA based on A2A queue depth, not in-pod
-  concurrency. Browser contexts are isolated, but Chromium memory grows
-  fast under concurrent load, and per-pod simplicity is worth more than
-  in-pod parallelism for v1.
-- Concurrency-within-pod can be added later if profiling shows it's
-  needed.
+- Foragent processes tool calls with one context each; the default
+  deployment is one replica.
+- The MCP task store is in memory, so a pod restart loses in-flight
+  tasks; the caller sees a lost task and can retry. Running more than one
+  replica needs a durable, shared task store.
+- Horizontal scaling is by replica count, not in-pod concurrency.
+  Browser contexts are isolated, but Chromium memory grows fast under
+  concurrent load, and per-pod simplicity is worth more than in-pod
+  parallelism for v1. Held contexts (§3.5) are capped per pod for the
+  same reason.
 
 ### 3.7 LLM tier routing
 
@@ -219,7 +276,7 @@ Foragent/
 │   │   └── ci.yml
 │   └── copilot-instructions.md
 ├── src/
-│   ├── Foragent.Agent/              -- A2A server host (executable)
+│   ├── Foragent.Agent/              -- MCP server host (executable)
 │   ├── Foragent.Browser/            -- Playwright wrapper
 │   ├── Foragent.Capabilities/       -- Task-level capability definitions
 │   └── Foragent.Credentials/        -- ICredentialBroker abstraction
@@ -228,7 +285,7 @@ Foragent/
 │   ├── Foragent.Browser.Tests/
 │   └── Foragent.Integration.Tests/
 ├── samples/
-│   └── Foragent.Sample.Console/     -- Minimal A2A client
+│   └── Foragent.Sample.Console/     -- Minimal MCP client
 ├── docs/
 │   ├── architecture.md
 │   ├── capabilities.md
@@ -245,16 +302,18 @@ Foragent/
 
 ### 4.2 Project responsibilities
 
-- **Foragent.Agent** — entry point. Hosts the A2A server. Owns DI wiring,
-  configuration, logging, and the agent loop. Depends on RockBot
-  framework NuGets for agent infrastructure.
+- **Foragent.Agent** — entry point. Hosts the MCP server (tools,
+  resources, Tasks extension, API-key auth). Owns DI wiring,
+  configuration and logging. Depends on RockBot framework NuGets for
+  agent infrastructure (LLM tiers, skills, memory, dreams).
 - **Foragent.Browser** — wraps Microsoft.Playwright. Owns browser and
   context lifecycle. Exposes a clean .NET API to the rest of the project
   so Playwright could theoretically be swapped later without rewriting
   the agent loop.
-- **Foragent.Capabilities** — task-level operations exposed via A2A
-  (post-to-site, extract-data, fill-form, etc.). Each capability is a
-  small focused class. This is the *product surface* of Foragent.
+- **Foragent.Capabilities** — the task-level operations behind the MCP
+  tools. Each capability is a small focused class with a typed input,
+  a typed result and no transport types; the host maps it to a tool.
+  This is the *product surface* of Foragent.
 - **Foragent.Credentials** — `ICredentialBroker` abstraction plus a
   small set of built-in implementations (in-memory for dev, k8s secrets
   for prod). External users bring their own implementations for other
@@ -268,8 +327,9 @@ Foragent/
 - **Microsoft.Extensions.AI** — LLM abstraction for internal agent reasoning
 - **Microsoft.Extensions.Hosting** — host model
 - **xUnit** — testing
-- **RockBot framework** — agent loop, A2A server primitives, tier routing,
-  skill-doc support
+- **ModelContextProtocol C# SDK** — MCP server (streamable HTTP) plus the
+  Tasks extension
+- **RockBot framework** — tier routing, skills, memory, dream loop
 - **Base container image:** `mcr.microsoft.com/playwright/dotnet` (ships
   Chromium and dependencies)
 
@@ -282,13 +342,13 @@ MIT license. Matches CSLA and the broader .NET OSS ecosystem.
 ## 5. Capability surface
 
 The capability list is the product. Foragent's value is what verbs it
-exposes via A2A, not what's inside.
+exposes as MCP tools, not what's inside.
 
 ### 5.1 Capability model
 
 Foragent exposes capabilities at two tiers:
 
-1. **Generalist.** One capability — `browser-task` — that accepts
+1. **Generalist.** One capability — `browser_task` — that accepts
    free-form intent plus optional URL and credential hints. Runs an
    LLM-in-the-loop planner over the browser primitives, using any
    learned site knowledge from the skills and memory stores (§5.6) as
@@ -296,23 +356,52 @@ Foragent exposes capabilities at two tiers:
    invoke.
 2. **Fast-path specialists.** A small set of narrow, structured
    capabilities that do one well-defined thing cheaply and
-   deterministically. `fetch-page-title` and `extract-structured-data`
-   are specialists. New specialists are added only when usage shows a
+   deterministically. `learn_form_schema` and `execute_form_batch` are
+   the specialists today. New specialists are added only when usage shows a
    consistent, high-volume pattern that benefits from a typed interface.
 
 Most real callers are themselves LLM agents. They default to the
 generalist. Specialists exist to keep deterministic, programmatic
 callers cheap — not to proliferate.
 
-### 5.2 Initial capability set (v0.2)
+### 5.2 Capability set (v0.3)
 
-| Capability | Tier | Description |
-|------------|------|-------------|
-| `browser-task` | Generalist | Given intent + optional URL, credential id, and allowed-hosts list, plan and drive the browser to fulfill the intent. Uses RockBot skills + memory as priming. Returns a result or a structured intermediate artifact (e.g. a learned form schema). |
-| `learn-form-schema` | Specialist (phase-1) | Given a URL and optional credential, introspect a form and return its schema — fields, types, dropdown dependencies, validation rules. Persists the schema as a skill (§5.6). Returns the schema to the caller for review. |
-| `execute-form-batch` | Specialist (phase-2) | Given a learned schema (by id or inline) and a batch of row data, submit the form once per row. Streams A2A progress updates. Handles partial failure. |
+The three capabilities are MCP tools. Tool names use underscores (the
+v0.2 A2A skill ids used hyphens).
 
-After step 9 the v0.2 surface is three skills. The v0.1 `post-to-site`
+| Tool | Tier | Annotations | Description |
+|------|------|-------------|-------------|
+| `browser_task` | Generalist | `readOnly: false`, `destructive: true`, `openWorld: true` | Given intent, allowed-hosts list and optional URL, credential id and budgets (`maxSteps` default 60/max 150, `maxSeconds` default 120/max 600), plan and drive the browser to fulfill the intent. Uses RockBot skills + memory as priming. Returns `status` (`done` / `failed` / `incomplete`), `summary`, optional `result`, `steps` and `navigations`. |
+| `learn_form_schema` | Specialist (phase 1) | `readOnly: true`, `destructive: false`, `idempotent: true`, `openWorld: true` | Given a URL, allowed hosts and optional form selector, introspect a form and return its schema — fields, types, dropdown dependencies, validation rules. Never submits. Persists the schema as a skill (§5.6) and returns it with the skill name. |
+| `execute_form_batch` | Specialist (phase 3) | `readOnly: false`, `destructive: true`, `openWorld: true` | Given a learned schema (`schemaRef` or inline `schema`), rows and allowed hosts, submit the form once per row. Reports per-row progress, carrying each row's outcome. Default mode `abort-on-first`; `continue` attempts every row. Handles partial failure. |
+
+**Every tool:**
+
+- validates its arguments against the same rules regardless of caller
+  (mandatory allowlist §7.1, URL inside the allowlist, budget clamps);
+- returns its typed result as both `structuredContent` (with an advertised
+  `outputSchema`) and the same JSON as text, and reports caller-facing
+  failures (bad input, unknown credential, form not found) as
+  `isError: true` results rather than protocol errors;
+- runs as an **MCP task** when the caller opts in (execution mode
+  `optional`), and as a plain call otherwise;
+- reports **progress notifications** — one per planner step for
+  `browser_task` (action and target only, never typed text), and before
+  and after each row for `execute_form_batch`;
+- honours **cancellation** (`notifications/cancelled` for a plain call,
+  task cancel for a task) through the call's cancellation token.
+
+**Resources:**
+
+| URI | Content |
+|-----|---------|
+| `foragent://credentials` | The credential-id catalog (§6.4): ids and kinds, never values. |
+| `foragent://skills` | Site knowledge under `sites/`: primers, learned skills and form schemas, with `hasSchema` marking those usable as `schemaRef`. |
+| `foragent://skills/{+name}` | One site skill's markdown content. |
+| `foragent://schemas/{+name}` | A form schema saved by `learn_form_schema`. |
+
+The v0.2 surface was the same three capabilities as A2A skills
+(`browser-task`, `learn-form-schema`, `execute-form-batch`). The v0.1 `post-to-site`
 capability was removed in step 7 once the seeded `bsky.app` skill +
 `browser-task` covered it; the v0.1 `fetch-page-title` and v0.1
 `extract-structured-data` specialists were removed in step 9 — the
@@ -339,7 +428,7 @@ and do not ship as separate advertised skills either.
 
 - **Task-level, not action-level.** "Submit these rows to that form"
   is a capability; "click button" is not.
-- **Clear contracts even for the generalist.** `browser-task`'s input
+- **Clear contracts even for the generalist.** `browser_task`'s input
   shape is typed (intent, url?, credentialId?, allowedHosts, maxSteps?);
   only the *plan* inside is LLM-generated.
 - **Return structured state, not narrative, when the caller needs to
@@ -375,12 +464,12 @@ To make this work:
   and get an id the caller can reference in Phase 3.
 - Phase-3 capabilities **accept a learned-artifact reference or inline
   artifact** as input, alongside per-invocation data.
-- Phase-3 capabilities **stream progress and handle partial failure**
-  over A2A — not batch-atomic.
+- Phase-3 capabilities **report progress and handle partial failure** —
+  not batch-atomic.
 
-This is not an A2A protocol change. A2A 1.0 already supports structured
-response parts, streaming status updates, and task-id references; v0.2
-makes explicit use of all three.
+Over MCP these map to structured tool results (`structuredContent` with
+an output schema), progress notifications, and the persisted skill name
+the phase-1 result returns, which the caller passes back as `schemaRef`.
 
 ### 5.6 Learning substrate
 
@@ -430,19 +519,60 @@ skill id. Framework-feedback tracks this as a candidate
 
 ### 5.7 Human-in-the-loop
 
-Review gates are the **caller's** responsibility, not Foragent's.
+There are three kinds of human involvement, and they are handled
+differently.
 
-- Foragent returns structured state at phase boundaries (§5.5).
-- The caller decides whether to proceed. Human callers use their own
-  UI; agent callers make the decision programmatically.
-- Foragent does **not** block waiting for review. Each phase is a
-  separate A2A task.
+**1. Review between phases — the caller's job.** Foragent returns
+structured state at phase boundaries (§5.5) and does not wait for
+review. The caller decides whether to proceed (human callers use their
+own UI; agent callers decide programmatically), and each phase is a
+separate tool call.
 
-A2A's `input-required` state is used only for mid-task credential
-flows (2FA, §6.6). It is not used as a general "stop and let the human
-review" mechanism — that coupling would force Foragent to hold browser
-state across potentially-long human delays, which conflicts with the
-one-context-per-task model (§3.5).
+**2. Takeover — Foragent asks, in its own browser.** When the planner
+hits a login wall, captcha, 2FA prompt, or anything else it can't safely
+pass, it asks for a **human takeover**:
+
+- Foragent raises a **URL-mode elicitation** whose URL is a live view of
+  that task's browser context, served by Foragent (a CDP screencast with
+  input forwarding).
+- The human completes the step there, in Foragent's browser. The
+  password, code or captcha answer is never typed into the caller, a
+  model or a tool argument.
+- The URL is **one-time, short-lived, and bound to the task and the
+  caller**. It can't be reused or opened by another caller.
+- On success Foragent exports `storageState` and persists it through the
+  credential broker as a credential-class secret (§6.5), so later tasks
+  with the same `credentialId` skip the login. The planner then
+  re-snapshots and carries on.
+
+**3. Confirmation before a consequential step — Foragent asks.** The
+caller's gate (for RockBot, its consequential-action gate) only sees the
+`browser_task` call, so it approves the *intent*. The irreversible
+click — post, send, submit, delete — happens inside Foragent's loop,
+after the caller has stopped looking. So Foragent asks itself before
+that step:
+
+- It raises a **form-mode elicitation** showing the concrete payload:
+  the action, the target URL, and the text or form values, with secret
+  values masked.
+- **Approve** continues the step. **Reject**, decline, or a client that
+  can't answer fails the task cleanly *without acting*.
+- A per-call `confirm` policy controls this: `always` (the default) or
+  `never`. `never` is honoured only for a caller whose authentication
+  explicitly allows it (an `AllowConfirmNever` flag on its API-key
+  entry); otherwise it is treated as `always`.
+- `execute_form_batch` confirms once per batch (the first row plus the
+  row count), not once per row.
+- The prohibited list (§7.3) is absolute. Approval never unlocks a
+  prohibited action.
+
+**How the elicitation travels.** In task mode, elicitation goes through
+the task store (status `input_required`, answered with a task update) —
+the path RockBot uses. A plain call on a client that supports MRTR gets
+an `input_required` result with a sealed `requestState` and resumes when
+retried with the answer. A client with neither gets a clean failure.
+Both takeover and confirmation hold a browser context while the human
+responds, under the bounded hold of §3.5.
 
 ---
 
@@ -456,8 +586,8 @@ agent action:
 - A browser session can authenticate to accounts, post publicly, make
   purchases.
 - Credentials passed in plaintext to an agent end up in: the calling
-  agent's LLM context (and thus model provider logs), A2A message
-  bodies, structured logs, tracing spans.
+  agent's LLM context (and thus model provider logs), tool-call
+  arguments, structured logs, tracing spans.
 - A prompt-injection attack on the calling agent (via, say, a malicious
   page scraped earlier) could exfiltrate any credentials that agent
   has been given.
@@ -479,7 +609,7 @@ public interface ICredentialBroker
 ```
 
 The calling agent passes a credential **identifier** (e.g.
-`rockbot/social/bluesky-rocky`) in the A2A task payload. Foragent's
+`rockbot/social/bluesky-rocky`) as the tool's `credentialId` argument. Foragent's
 broker resolves the identifier to actual credential values inside the
 Foragent process. The values are used to authenticate the browser
 session and never leave the process.
@@ -508,15 +638,19 @@ Foragent only resolves credentials that already exist.
 The agent can however report a *catalog of credential identifiers* it
 has access to (without values), so a calling agent can say "I'd need
 a Bluesky credential to do this and I don't see one configured — please
-add one."
+add one." In v0.3 the catalog is the MCP resource `foragent://credentials`
+(ids and kinds only), backed by `ICredentialCatalog`.
 
 ### 6.5 Storage state and session persistence
 
 Browser session state (cookies, localStorage, etc.) is treated as a
-credential. After successful login, `storageState` is exported and
-persisted via the broker as a separate credential reference. Subsequent
+credential. After successful login — including a login the human
+completed in a takeover (§5.7) — `storageState` is exported and
+persisted via the broker as a separate credential reference, stored
+under the task's `credentialId`. Subsequent
 tasks load the stored session rather than re-authenticating, reducing
-2FA challenges and login latency.
+2FA challenges and login latency. A context held for a human (§3.5)
+exports its `storageState` before waiting, so it can be resumed.
 
 Storage state is refreshed periodically (default: weekly) or on demand
 when it is detected as expired.
@@ -525,13 +659,18 @@ when it is detected as expired.
 
 App passwords are preferred where available (Bluesky, Google).
 
-When a real 2FA challenge occurs:
+When a real 2FA challenge occurs (v0.3):
 
-- Foragent transitions the A2A task to **input-required** state.
-- The calling agent receives the request, surfaces it to the human
-  (via whatever notification channel the calling agent uses).
-- The human responds with the code through the calling agent.
-- Foragent resumes the task using the provided code.
+- The planner asks for a **takeover** (§5.7): Foragent raises a URL-mode
+  elicitation pointing at the live view of the task's browser.
+- The calling agent shows the URL to the human, through whatever
+  notification channel it uses.
+- The human enters the code **in Foragent's browser**, not through the
+  caller, so the code never passes through the caller's model or logs.
+- Foragent persists the resulting session (§6.5) and resumes the task.
+
+(v0.2 planned to carry the code back through A2A `input-required`. The
+takeover keeps the code out of the caller entirely.)
 
 TOTP secrets are **not** stored alongside passwords by default. Doing so
 defeats the purpose of 2FA (a single-store breach exposes both factors).
@@ -544,7 +683,7 @@ flow is the recommended pattern.
 
 ### 7.1 Domain allowlists
 
-Every capability invocation — especially the generalist `browser-task`
+Every capability invocation — especially the generalist `browser_task`
 (§5.2) — **must** carry an explicit allowed-hosts list. Empty list
 **rejects** the task; there is no default-permissive mode.
 
@@ -586,19 +725,28 @@ that can do irreversible high-stakes actions without human confirmation.
 
 Every task records:
 
-- Caller identity (from A2A)
-- Capability invoked and parameters
+- Caller identity (from MCP authentication)
+- Capability invoked and parameters (allowlist, start host, credential
+  id, budgets, row count — not free-text intent or field values)
 - Domains navigated to
 - Form submissions (with field names but not sensitive values)
 - Completion status
 
 Sensitive values (credential contents, form values for password fields)
-are never logged.
+are never logged. That includes the planner's own tool arguments: the
+text it types and the page content it reads stay out of logs, including
+the framework's tool-call logging.
 
 ### 7.5 Multi-tenant isolation
 
-Tenant identity comes from the A2A caller identity, not from request
-payloads.
+Tenant identity comes from the authenticated MCP caller, not from
+request payloads. v0.3 authenticates with an API key (`X-Api-Key` or
+`Authorization: Bearer`) that maps to a caller id and tenant id; MCP
+OAuth replaces it later, with the same claims.
+
+- MCP tasks are owned by the tenant that created them. Another tenant's
+  `tasks/get`, `tasks/update` or `tasks/cancel` is answered as if the
+  task didn't exist, so a task id is not a bearer secret.
 
 - Browser contexts are per-task; cross-task contamination is impossible.
 - Credential namespaces are per-tenant. A tenant's broker queries are
@@ -618,7 +766,7 @@ one tenant is easy.
 - **RockBot the agent** — Rocky's personal AI agent (the running djinn
   instance).
 - **RockBot the framework** — NuGet packages providing agent infrastructure
-  (A2A server primitives, agent loop, tier routing, skill-doc support,
+  (agent loop, tier routing, skills, memory, dream loop,
   Microsoft.Extensions.AI integration patterns).
 
 Foragent depends on RockBot **the framework**, not RockBot **the agent**.
@@ -648,8 +796,9 @@ This is valuable in itself:
 
 Areas where Foragent's needs will probably surface framework gaps:
 
-- **A2A server-side primitives** — RockBot the agent has been more A2A
-  client than server.
+- **Server-side primitives** — RockBot the agent has been more client
+  than server. (v0.1–v0.2 pushed on A2A server primitives; v0.3 hosts an
+  MCP server on the framework, as RockBot's own ResearchAgent does.)
 - **Capability/skill declaration patterns** for agents with narrow,
   well-defined surfaces (vs. RockBot's broad personality-driven model).
 - **Stateless or near-stateless agent topology** (vs. RockBot's rich
@@ -726,6 +875,29 @@ hard design questions until usage forces them.
    ~2–3× tokens per call, zero deterministic high-volume callers today),
    and was out of spec on §7.1 mandatory allowlists. Advertised surface
    lands at `browser-task` + `learn-form-schema` + `execute-form-batch`.
+
+**Steps 10–13 — v0.3 sequence (MarimerLLC/foragent#16):**
+
+10. **MCP transport.** Serve the three capabilities as MCP tools
+    (streamable HTTP at `/mcp`, Tasks extension, progress, annotations,
+    structured output) with the credential catalog and site skills as
+    resources and API-key auth. Capabilities become transport-neutral
+    (typed input, `CapabilityOutcome<T>` result, `ITaskInteraction` for
+    progress). Drop the A2A gateway, the RabbitMQ bus subscription and
+    the A2A cancel registry; MCP cancellation replaces the registry.
+    Upgrade to the current RockBot framework (0.19). Spec v0.3.
+11. **Confirmation + bounded hold.** Foragent-side confirmation
+    elicitation before consequential steps, with the `confirm` policy
+    (§5.7). `HoldTimeout` / `MaxHeldContexts` and storage-state export
+    before waits (§3.5). Elicitation through the task store for tasks
+    and MRTR for plain calls.
+12. **Takeover + session persistence.** The live-view takeover page, a
+    URL-mode elicitation with a one-time token bound to task and caller,
+    and `storageState` persisted through the broker and reused (§5.7,
+    §6.5, §6.6).
+13. **Production readiness.** The Kubernetes-secrets broker (§6.3),
+    deploy manifests with NetworkPolicy egress limits (§7.2), and a
+    secret-leak test sweep across tool results, logs and traces.
 
 Each milestone produces framework feedback. Capture it in
 `docs/framework-feedback.md` — some will be small ergonomic fixes; some
@@ -812,10 +984,14 @@ These are real design questions deferred until usage forces an answer.
    not as sensitive as raw credentials. Does it need stronger protection
    than the credential broker provides, or is broker-level fine?
 4. **Capability versioning.** When a capability's contract changes, how
-   does the A2A capability advertisement signal that to callers?
-   Defer until a capability actually needs to change shape.
-5. **Tenant identity model.** A2A 1.0-preview's identity model is still
-   evolving. Lock in the tenant identity story once A2A 1.0 stabilizes.
+   is that signalled to callers? In v0.3 the tool's input and output
+   schemas are the contract, and MCP clients re-read them through
+   `tools/list` (and `notifications/tools/list_changed`). An incompatible
+   change gets a new tool name. Defer anything more until a tool actually
+   needs to change shape.
+5. ~~Tenant identity model.~~ **Closed** in v0.3 §7.5 — tenant identity
+   comes from MCP authentication (API key now, MCP OAuth later), never
+   from tool arguments.
 6. **Structured artifacts in `ISkillStore`.** Learned form schemas
    (§5.6) are typed JSON; skills store markdown. Stretch the skill
    shape (fenced JSON, re-parse on retrieval) or add a parallel
@@ -839,15 +1015,15 @@ need to be revisited.
 |---|----------|-----------|
 | 1 | Use Playwright via NuGet, not via MCP server container | Direct library access, native .NET ergonomics, lower latency, fewer moving parts. |
 | 2 | Build as a dedicated agent, not as RockBot internals | Right abstraction level, cleaner credential blast radius, reusable beyond RockBot, validates RockBot framework. |
-| 3 | Use A2A protocol, not custom protocol | A2A's task lifecycle (working / input-required / completed) maps cleanly to long-running browser tasks; RockBot already supports A2A 1.0-preview. |
+| 3 | ~~Use A2A protocol, not custom protocol~~ **Superseded by #21 (v0.3).** | A2A's task lifecycle (working / input-required / completed) mapped cleanly to long-running browser tasks; RockBot supported A2A 1.0-preview. MCP now covers each reason (§3.3). |
 | 4 | One shared browser instance, fresh BrowserContext per task | Faster than browser-per-task, cleaner than persistent contexts, isolation guarantees come from BrowserContext design. |
-| 5 | One A2A task per pod by default; scale horizontally | Simpler than in-pod concurrency; KEDA can scale on queue depth. |
+| 5 | Few concurrent tasks per pod, one replica by default; scale horizontally. (v0.2 wording: "one A2A task per pod".) | Simpler than in-pod concurrency. v0.3's in-memory MCP task store ties tasks to one replica; more replicas need a shared store (§3.6). |
 | 6 | Standalone project, separate from RockBot repo | Forces clean API boundary; validates RockBot as a framework rather than a single-app codebase. |
 | 7 | Foragent depends on RockBot framework via versioned NuGet | Forces real release discipline on the framework side. |
 | 8 | Credentials by reference, never by value | Calling agent never sees credential contents; minimizes blast radius from prompt injection or log exfiltration. |
 | 9 | ICredentialBroker is pluggable; ship in-memory + k8s-secrets | Most users want different secret stores; abstraction lets them bring their own. |
 | 10 | Storage state persisted as credential-class secret | Avoids repeated logins and 2FA challenges; same security model as raw credentials. |
-| 11 | 2FA handled via A2A input-required state, not stored TOTP | Storing TOTP defeats 2FA; human-in-loop preserves the security property. |
+| 11 | 2FA handled by a human in the loop, not stored TOTP. **Amended in v0.3:** the human completes the step in a takeover of Foragent's browser (#24), not by passing the code through the caller via `input-required`. | Storing TOTP defeats 2FA; human-in-loop preserves the security property. The takeover also keeps the code out of the caller's model and logs. |
 | 12 | Multi-tenant from day one, even with one tenant | Designing for multi-tenant later is painful; designing for it and having one tenant is easy. |
 | 13 | MIT license | Matches CSLA and the broader .NET OSS ecosystem. |
 | 14 | .NET 10, C# latest | Current stable .NET as of project start. |
@@ -856,4 +1032,9 @@ need to be revisited.
 | 17 | Use RockBot's `TieredChatClientRegistry` (Low/Balanced/High) with Balanced as the injected default | Future cost-optimization can route cheaper classes of work (extraction, snapshot summarization) to Low without capability rewrites. v0.2 ships with one model aliased across tiers. |
 | 18 | Allowlists are mandatory per-task with wildcard support (`*.example.com`, `*`) | Generalist LLM-in-the-loop planner has much wider blast radius than fixed-flow specialists; empty list must reject. Wildcards keep callers from enumerating subdomains. |
 | 19 | Learned site knowledge lives in RockBot's `ISkillStore` + `ILongTermMemory`, not a Foragent-local store | Framework-owned persistence is already packable, DI-registerable, and has BM25+semantic hybrid retrieval with importance weighting. Building parallel infrastructure would be duplicate work and would miss the framework-validation goal (§8). |
-| 20 | Multi-phase flows (learn → review → execute) are expressed as separate A2A tasks, not one long-running task with `input-required` | Review gates are the caller's concern; Foragent would otherwise have to hold browser state across arbitrary human delays, breaking the one-context-per-task isolation model (§3.5). |
+| 20 | Multi-phase flows (learn → review → execute) are expressed as separate tool calls, not one long-running task waiting for input. **Amended in v0.3:** the "never hold a context across a human wait" part is superseded by the bounded hold (#25); separate calls for review still stand. | Review gates are the caller's concern and can take days; holding browser state that long breaks the one-context-per-task model (§3.5). Takeover and confirmation are short in-task waits, bounded by #25. |
+| 21 | Serve Foragent over MCP (streamable HTTP + Tasks extension), and drop A2A | Every reason for A2A (#3) now has an MCP equivalent (§3.3). RockBot's MCP bridge is far more capable than its A2A path, and any MCP client can call Foragent. Tools stay task-level (#2, §3.2) — this is a transport change, not a move to a Playwright MCP server. |
+| 22 | Tool annotations drive the caller's gate: `browser_task` and `execute_form_batch` never claim `readOnlyHint: true` | RockBot's bridge routes any tool without `readOnlyHint: true` through its consequential-action gate. Claiming read-only on a tool that can post or submit would skip it. |
+| 23 | Foragent confirms consequential steps itself, with a per-call `confirm` policy (`always` default; `never` only for callers explicitly allowed) | The caller's gate approves the intent of the `browser_task` call; the irreversible click happens later inside Foragent's loop. Only Foragent sees the concrete payload at that moment. §7.3 stays absolute. |
+| 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. |
+| 25 | Bounded hold for in-task human waits: `HoldTimeout` (default 10 min), `MaxHeldContexts` per pod, `storageState` exported before waiting, resumable failure on timeout | Takeover and confirmation need a live context while a human responds. Bounding the wait keeps Chromium memory and isolation (§3.5–3.6) under control; saved state makes a timeout recoverable instead of lost. |

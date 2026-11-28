@@ -10,14 +10,24 @@ namespace Foragent.Credentials;
 /// broker instead.
 /// </summary>
 public sealed class InMemoryCredentialBroker(
-    IOptionsMonitor<InMemoryCredentialBrokerOptions> options) : ICredentialBroker
+    IOptionsMonitor<InMemoryCredentialBrokerOptions> options) : ICredentialBroker, ICredentialCatalog
 {
+    public Task<IReadOnlyList<CredentialDescriptor>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<CredentialDescriptor> list = [.. options.CurrentValue.Credentials
+            .Where(kvp => IsConfigured(kvp.Value))
+            .OrderBy(kvp => kvp.Key, StringComparer.Ordinal)
+            .Select(kvp => new CredentialDescriptor(kvp.Key, kvp.Value.Kind))];
+        return Task.FromResult(list);
+    }
+
     public Task<CredentialReference> ResolveAsync(
         string credentialId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = options.CurrentValue;
-        if (!snapshot.Credentials.TryGetValue(credentialId, out var entry))
+        if (!snapshot.Credentials.TryGetValue(credentialId, out var entry) || !IsConfigured(entry))
             throw new CredentialNotFoundException(credentialId);
 
         // Config binding is text-native (appsettings / user-secrets / env vars
@@ -30,6 +40,15 @@ public sealed class InMemoryCredentialBroker(
             entry.Kind,
             entry.Values));
     }
+
+    /// <summary>
+    /// An entry with no non-empty value isn't a usable credential. Config
+    /// templates (docker-compose's <c>${VAR:-}</c>) create such entries when
+    /// the operator leaves the variables unset; listing them would invite
+    /// callers to pass an id that can't authenticate.
+    /// </summary>
+    private static bool IsConfigured(InMemoryCredentialEntry entry) =>
+        entry.Values.Values.Any(v => !string.IsNullOrEmpty(v));
 }
 
 public sealed class InMemoryCredentialBrokerOptions

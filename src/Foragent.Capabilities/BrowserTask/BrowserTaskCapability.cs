@@ -1,25 +1,23 @@
 using System.Text;
-using System.Text.Json;
+using System.Text.Json.Serialization;
 using Foragent.Browser;
 using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
-using RockBot.A2A;
 using RockBot.Host;
 
 namespace Foragent.Capabilities.BrowserTask;
 
 /// <summary>
-/// The generalist <c>browser-task</c> capability (spec §5.2). Runs an
+/// The generalist <c>browser_task</c> capability (spec §5.2). Runs an
 /// LLM-in-the-loop planner over a small ref-based tool surface against a
 /// per-task <see cref="IBrowserAgentPage"/>. This is Foragent's primary
 /// capability — specialists exist only where deterministic, programmatic
 /// callers benefit from a typed shape.
 ///
-/// Step 7 wires the learning substrate: <see cref="ISkillStore"/> +
-/// <see cref="ILongTermMemory"/> provide priming on plan, and successful
-/// tasks write a learned skill back so subsequent runs against the same
-/// site benefit from accumulated knowledge (spec §5.6).
+/// <see cref="ISkillStore"/> + <see cref="ILongTermMemory"/> provide priming
+/// on plan, and successful tasks write a learned skill back so subsequent
+/// runs against the same site benefit from accumulated knowledge (spec §5.6).
 /// </summary>
 public sealed class BrowserTaskCapability(
     IBrowserSessionFactory browserFactory,
@@ -27,21 +25,8 @@ public sealed class BrowserTaskCapability(
     ICredentialBroker credentialBroker,
     BrowserTaskPriming priming,
     ISkillStore skillStore,
-    ILogger<BrowserTaskCapability> logger) : ICapability
+    ILogger<BrowserTaskCapability> logger)
 {
-    public static AgentSkill SkillDefinition { get; } = new()
-    {
-        Id = "browser-task",
-        Name = "Browser Task (generalist)",
-        Description = "Drive a browser with an LLM-in-the-loop planner to accomplish a free-form intent. "
-            + "PASS INPUT AS AN A2A DATA PART (a structured JSON object), not as prose inside the text message. "
-            + "When calling via RockBot's invoke_agent, populate the 'data' parameter with this object; "
-            + "the text 'message' should only be a human-readable summary. "
-            + "Fields: {\"intent\":\"what to accomplish\",\"allowedHosts\":[\"host\",\"*.host\",\"*\"],\"url\":\"optional start\",\"credentialId\":\"optional\",\"maxSteps\":60,\"maxSeconds\":120}. "
-            + "'intent' and 'allowedHosts' are REQUIRED — an empty allowlist rejects the task (spec §7.1). Use [\"*\"] explicitly when any host is acceptable. "
-            + "Returns a short summary plus optional structured result string."
-    };
-
     private const string SystemPrompt = """
         You drive a real web browser to accomplish a task on behalf of another agent.
 
@@ -62,30 +47,24 @@ public sealed class BrowserTaskCapability(
           - When the task is done, call done() with a concise summary. If the caller asked for a specific value (e.g. a page title), include it as the result argument.
         """;
 
-    public string SkillId => SkillDefinition.Id;
-    public AgentSkill Skill => SkillDefinition;
-
-    public async Task<AgentTaskResult> ExecuteAsync(AgentTaskRequest request, AgentTaskContext context)
+    public async Task<CapabilityOutcome<BrowserTaskResult>> ExecuteAsync(
+        BrowserTaskInput input,
+        ITaskInteraction interaction,
+        CancellationToken ct)
     {
-        var ct = context.MessageContext.CancellationToken;
-        var input = BrowserTaskInput.Parse(request);
-
-        if (input.Error is not null)
-            return CapabilityResult.Error(request, input.Error);
-
         // credentialId is accepted by the input shape but not consumed by the
-        // planner in step 6. Resolve it so we fail fast (and audit-log access)
-        // if the caller references an unknown id. A future step exposes a
-        // typed login tool that actually uses the resolved values.
-        if (!string.IsNullOrWhiteSpace(input.CredentialId))
+        // planner yet. Resolve it so we fail fast (and audit-log access) if the
+        // caller references an unknown id. Step 12 uses the resolved values
+        // for session storage-state reuse.
+        if (input.CredentialId is not null)
         {
             try
             {
-                _ = await credentialBroker.ResolveAsync(input.CredentialId!, ct);
+                _ = await credentialBroker.ResolveAsync(input.CredentialId, ct);
             }
             catch (CredentialNotFoundException ex)
             {
-                return CapabilityResult.Error(request, $"Credential '{ex.CredentialId}' is not configured.");
+                return CapabilityOutcome<BrowserTaskResult>.Fail($"Credential '{ex.CredentialId}' is not configured.");
             }
         }
 
@@ -96,16 +75,16 @@ public sealed class BrowserTaskCapability(
 
         try
         {
-            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist!.IsAllowed, linkedCts.Token);
+            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, linkedCts.Token);
             await using var page = await session.OpenAgentPageAsync(linkedCts.Token);
 
             if (input.Url is not null)
                 await page.NavigateAsync(input.Url, linkedCts.Token);
 
             state.MaxSteps = input.MaxSteps;
-            var tools = new BrowserTaskTools(page, state, input.Allowlist!, logger).BuildFunctions();
+            var tools = new BrowserTaskTools(page, state, input.Allowlist, interaction, logger).BuildFunctions();
 
-            var primingText = await priming.BuildAsync(input.Intent!, input.Allowlist!, linkedCts.Token);
+            var primingText = await priming.BuildAsync(input.Intent, input.Allowlist, linkedCts.Token);
             var messages = new List<ChatMessage>
             {
                 new(ChatRole.System, SystemPrompt),
@@ -134,14 +113,14 @@ public sealed class BrowserTaskCapability(
             catch (OperationCanceledException) when (budgetCts.IsCancellationRequested && !ct.IsCancellationRequested)
             {
                 logger.LogInformation(
-                    "browser-task budget exhausted after {Seconds}s / {Steps} step(s)",
+                    "browser_task budget exhausted after {Seconds}s / {Steps} step(s)",
                     input.MaxSeconds, state.Steps);
             }
 
             if (state.IsDone)
                 await TryWriteLearnedSkillAsync(input, state, linkedCts.Token);
 
-            return BuildResult(request, input, state);
+            return BuildResult(input, state);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -149,8 +128,8 @@ public sealed class BrowserTaskCapability(
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "browser-task failed after {Steps} step(s)", state.Steps);
-            return CapabilityResult.Error(request, $"Browser task failed: {ex.Message}");
+            logger.LogWarning(ex, "browser_task failed after {Steps} step(s)", state.Steps);
+            return CapabilityOutcome<BrowserTaskResult>.Fail($"Browser task failed: {ex.Message}");
         }
     }
 
@@ -160,9 +139,9 @@ public sealed class BrowserTaskCapability(
         sb.Append("Intent: ").AppendLine(input.Intent);
         if (input.Url is not null)
             sb.Append("Starting URL: ").AppendLine(input.Url.ToString());
-        sb.Append("Allowed hosts: ").AppendLine(string.Join(", ", input.Allowlist!.Patterns));
+        sb.Append("Allowed hosts: ").AppendLine(string.Join(", ", input.Allowlist.Patterns));
         sb.Append("Step budget: ").Append(input.MaxSteps).Append(" steps / ").Append(input.MaxSeconds).AppendLine("s wall-clock.");
-        if (!string.IsNullOrWhiteSpace(input.CredentialId))
+        if (input.CredentialId is not null)
             sb.AppendLine("A credential id was provided but is not yet exposed as a tool. If authentication is required, call fail().");
         if (!string.IsNullOrWhiteSpace(primingText))
         {
@@ -183,14 +162,14 @@ public sealed class BrowserTaskCapability(
         if (state.Navigations.Count < 2)
             return;
 
-        var primaryHost = input.Allowlist!.Patterns
+        var primaryHost = input.Allowlist.Patterns
             .Select(p => p.TrimStart('*', '.'))
             .FirstOrDefault(p => !string.IsNullOrEmpty(p) && p != "*");
         if (string.IsNullOrEmpty(primaryHost))
             return;
 
         var hostSegment = SkillNaming.SanitizeHost(primaryHost);
-        var slug = Slugify(input.Intent!);
+        var slug = Slugify(input.Intent);
         var name = $"sites/{hostSegment}/learned/{slug}";
 
         try
@@ -253,7 +232,7 @@ public sealed class BrowserTaskCapability(
     {
         var sb = new StringBuilder();
         sb.Append("Intent: ").AppendLine(input.Intent);
-        sb.Append("Allowed hosts: ").AppendLine(string.Join(", ", input.Allowlist!.Patterns));
+        sb.Append("Allowed hosts: ").AppendLine(string.Join(", ", input.Allowlist.Patterns));
         sb.Append("Navigations (in order): ").AppendLine(string.Join(" → ", state.Navigations.Select(u => u.ToString())));
         sb.Append("Tool calls: ").Append(state.Steps).AppendLine(".");
         if (!string.IsNullOrWhiteSpace(state.Summary))
@@ -303,31 +282,28 @@ public sealed class BrowserTaskCapability(
         return string.IsNullOrEmpty(slug) ? "task" : slug;
     }
 
-    private static AgentTaskResult BuildResult(
-        AgentTaskRequest request,
-        BrowserTaskInput input,
-        BrowserTaskState state)
-    {
-        // Structured JSON payload so callers (usually other agents) can parse
-        // success vs. failure reliably; the summary field is the primary
-        // human-readable signal.
-        var payload = new
-        {
-            status = state.IsDone ? "done" : state.IsFailed ? "failed" : "incomplete",
-            summary = state.IsDone
-                ? state.Summary
-                : state.IsFailed
-                    ? state.FailureReason
-                    : $"Task did not terminate within {input.MaxSteps} steps / {input.MaxSeconds}s.",
-            result = state.Result,
-            steps = state.Steps,
-            navigations = state.Navigations.Select(u => u.ToString()).ToArray()
-        };
-        return CapabilityResult.Completed(request, JsonSerializer.Serialize(payload, SerializerOptions));
-    }
-
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        WriteIndented = false
-    };
+    private static BrowserTaskResult BuildResult(BrowserTaskInput input, BrowserTaskState state) => new(
+        Status: state.IsDone ? "done" : state.IsFailed ? "failed" : "incomplete",
+        Summary: state.IsDone
+            ? state.Summary
+            : state.IsFailed
+                ? state.FailureReason
+                : $"Task did not terminate within {input.MaxSteps} steps / {input.MaxSeconds}s.",
+        Result: state.Result,
+        Steps: state.Steps,
+        Navigations: [.. state.Navigations.Select(u => u.ToString())]);
 }
+
+/// <summary>
+/// Outcome of a <c>browser_task</c> run. <see cref="Status"/> is
+/// <c>done</c>, <c>failed</c> (the planner called <c>fail</c>) or
+/// <c>incomplete</c> (budget exhausted); <see cref="Summary"/> is the
+/// primary human-readable signal and <see cref="Result"/> carries any value
+/// the intent asked for.
+/// </summary>
+public sealed record BrowserTaskResult(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("summary")] string? Summary,
+    [property: JsonPropertyName("result")] string? Result,
+    [property: JsonPropertyName("steps")] int Steps,
+    [property: JsonPropertyName("navigations")] IReadOnlyList<string> Navigations);

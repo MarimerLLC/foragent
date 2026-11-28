@@ -1,32 +1,52 @@
 using System.ClientModel;
 using Foragent.Agent;
+using Foragent.Agent.Mcp;
 using Foragent.Browser;
 using Foragent.Capabilities;
 using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using RockBot.A2A;
-using RockBot.A2A.Gateway;
-using RockBot.A2A.Gateway.Auth;
 using RockBot.Host;
 using RockBot.Llm;
-using RockBot.Messaging.RabbitMQ;
+using RockBot.Messaging.InProcess;
 
+// Foragent: an MCP server (streamable HTTP at /mcp, with the Tasks extension)
+// exposing three task-level browser tools — browser_task, learn_form_schema,
+// execute_form_batch (spec v0.3 §5.2). Built on the RockBot framework for LLM
+// tiers, skills, memory and the dream loop; it talks to no message broker.
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Configuration.AddUserSecrets<Program>(optional: true);
 
-// ── LLM (required — browser-task's planner and form-schema enrichment reason
+// RockBot's function-invoking chat client logs every tool call's arguments
+// and the start of its result at Information. For Foragent's planner those
+// are the text it types (possibly a password) and page content, which must
+// never reach logs (spec §7.4). Its warnings carry no arguments, so keep
+// those. Framework-side redaction is tracked in docs/framework-feedback.md.
+builder.Logging.AddFilter("RockBot.Host.RockBotFunctionInvokingChatClient", LogLevel.Warning);
+
+// RockBot 0.19's host registers services whose dependencies (IToolRegistry,
+// ProfileHolder) only exist in the full RockBot agent. Foragent never
+// resolves them, but Development's build-time validation would refuse to
+// start (`dotnet run` uses the Development profile). Keep scope validation;
+// skip whole-container validation. Tracked in docs/framework-feedback.md.
+builder.Host.UseDefaultServiceProvider((context, opts) =>
+{
+    opts.ValidateScopes = context.HostingEnvironment.IsDevelopment();
+    opts.ValidateOnBuild = false;
+});
+
+// ── LLM (required — browser_task's planner and form-schema enrichment reason
 //    over page content via Microsoft.Extensions.AI). Config is namespaced
-//    under ForagentLlm so it can differ from the host's RockBot LLM config. ─
+//    under ForagentLlm so it can differ from any caller's LLM config. ──────
 
 var llmSection = builder.Configuration.GetSection("ForagentLlm");
-var llmEndpoint = llmSection["Endpoint"]
-    ?? throw new InvalidOperationException("ForagentLlm:Endpoint is required. Set FORAGENT_LLM_ENDPOINT.");
-var llmModelId = llmSection["ModelId"]
-    ?? throw new InvalidOperationException("ForagentLlm:ModelId is required. Set FORAGENT_LLM_MODEL_ID.");
-var llmApiKey = llmSection["ApiKey"]
-    ?? throw new InvalidOperationException("ForagentLlm:ApiKey is required. Set FORAGENT_LLM_API_KEY.");
+var llmEndpoint = llmSection["Endpoint"] is { Length: > 0 } e ? e
+    : throw new InvalidOperationException("ForagentLlm:Endpoint is required. Set FORAGENT_LLM_ENDPOINT.");
+var llmModelId = llmSection["ModelId"] is { Length: > 0 } m ? m
+    : throw new InvalidOperationException("ForagentLlm:ModelId is required. Set FORAGENT_LLM_MODEL_ID.");
+var llmApiKey = llmSection["ApiKey"] is { Length: > 0 } k ? k
+    : throw new InvalidOperationException("ForagentLlm:ApiKey is required. Set FORAGENT_LLM_API_KEY.");
 
 var openAiClient = new OpenAIClient(
     new ApiKeyCredential(llmApiKey),
@@ -54,27 +74,25 @@ if (embeddingsConfigured)
     builder.Services.AddSingleton(embeddingClient);
 }
 
-// ── Messaging (RabbitMQ) ─────────────────────────────────────────────────────
+// ── Messaging. The RockBot agent host still wants a bus (it subscribes and
+//    the scheduler publishes), but nothing outside this process listens: an
+//    in-process bus, as RockBot's own MCP servers use. ──────────────────────
 
-builder.Services.AddRockBotRabbitMq(opts =>
-    builder.Configuration.GetSection("RabbitMq").Bind(opts));
+builder.Services.AddRockBotInProcessMessaging();
 
 // ── Tiered chat clients (spec §3.7, Appendix #17). One configured model is
 //    aliased across Low/Balanced/High; capabilities that inject IChatClient
-//    receive the Balanced tier. Tier-aware capabilities (browser-task) may
-//    resolve TieredChatClientRegistry to escalate/de-escalate. The factory
-//    inside AddRockBotTieredChatClients already wraps with
-//    RockBotFunctionInvokingChatClient — AddRockBotChatClient is redundant
-//    once this is called.
+//    receive the Balanced tier. The factory inside AddRockBotTieredChatClients
+//    already wraps with RockBotFunctionInvokingChatClient — AddRockBotChatClient
+//    is redundant once this is called.
 builder.Services.AddRockBotTieredChatClients(
     lowInnerClient: foragentChatClient,
     balancedInnerClient: foragentChatClient,
     highInnerClient: foragentChatClient);
 
-// ── Agent host + A2A bus subscription ───────────────────────────────────────
+// ── Agent host ──────────────────────────────────────────────────────────────
 
-var gatewaySection = builder.Configuration.GetSection("Gateway");
-var agentName = gatewaySection["InternalAgentName"] ?? gatewaySection["AgentName"] ?? "Foragent";
+var agentName = builder.Configuration["Foragent:AgentName"] ?? "Foragent";
 
 // Skill + long-term memory paths. File-backed stores from RockBot.Host; both
 // directories are created on first write. docker-compose mounts a named volume
@@ -83,14 +101,21 @@ var memorySection = builder.Configuration.GetSection("ForagentMemory");
 var skillsPath = memorySection["SkillsPath"] ?? "data/skills";
 var memoryPath = memorySection["MemoryPath"] ?? "data/memory";
 
+// The framework's tool-call log otherwise resolves under the directives
+// folder in the binary directory, which isn't writable in the container.
+// It only records RockBot agent-loop sessions, which Foragent doesn't run,
+// but the directory is created when the log is first resolved.
+var toolCallLogPath = Path.GetFullPath(memorySection["ToolCallLogPath"] ?? "data/tool-call-log");
+builder.Services.Configure<ToolCallLogOptions>(opts => opts.BasePath = toolCallLogPath);
+
 // Dream loop (step 7.5). Opt-in via ForagentDreams:Enabled — default off so
 // local `dotnet run` smoke tests don't trigger scheduled LLM calls. The
 // docker-compose harness sets this to true. CronSchedule defaults to 03:00
 // UTC daily; framework default is every 12 hours, too frequent for a browser
 // worker. Directive files ship alongside the binary under ./directives/ —
 // DreamService resolves each directive path relative to
-// AgentProfileOptions.BasePath (confirmed via IL inspection; relative paths
-// combine against AppContext.BaseDirectory).
+// AgentProfileOptions.BasePath (relative paths combine against
+// AppContext.BaseDirectory).
 var dreamsSection = builder.Configuration.GetSection("ForagentDreams");
 var dreamsEnabled = dreamsSection.GetValue<bool?>("Enabled") ?? false;
 var directivesPath = dreamsSection["DirectivesPath"] ?? "directives";
@@ -102,19 +127,12 @@ builder.Services.AddRockBotHost(agent =>
 {
     agent.WithIdentity(agentName);
 
-    agent.AddA2A(opts =>
-    {
-        opts.Card = new AgentCard
-        {
-            AgentName = gatewaySection["AgentName"] ?? "Foragent",
-            Description = gatewaySection["Description"]
-                ?? "Browser agent exposing task-level web automation over A2A.",
-            Version = gatewaySection["Version"] ?? "1.0",
-            Skills = [.. ForagentCapabilities.Skills]
-        };
-    });
+    // RockBot's tiered chat clients resolve IWorkingMemory on every call
+    // (framework 0.19). Foragent doesn't use working memory itself; the
+    // in-memory TTL cache it registers is cheap.
+    agent.WithWorkingMemory();
 
-    // Step 7: skills + long-term memory as the learning substrate (spec §5.6).
+    // Skills + long-term memory as the learning substrate (spec §5.6).
     // FileSkillStore / FileMemoryStore pick up an IEmbeddingGenerator from DI
     // when registered (see ForagentEmbeddings above); otherwise they fall back
     // to BM25 retrieval.
@@ -146,57 +164,42 @@ builder.Services.AddRockBotHost(agent =>
             opts.DlqReviewEnabled = false;
             opts.WispFailureAnalysisEnabled = false;
 
-            // Empty protected list — the goal is that the dream improves
-            // primer skills over time, not that primers are frozen
-            // (operator can still edit them through other channels).
-            opts.ProtectedSkillPrefixes = [];
+            // No protected skills: the goal is that the dream improves
+            // primer skills over time, not that primers are frozen (operator
+            // can still edit them through other channels). RockBot 0.10.45
+            // removed DreamOptions.ProtectedSkillPrefixes; Foragent had it
+            // empty, so nothing changes.
         });
     }
 
     agent.Services.AddForagentCapabilities();
     agent.Services.AddHostedService<BskySeedSkillService>();
-
-    // Replace the framework's default stateless AgentTaskCancelHandler
-    // (which always returns TaskNotCancelable) with Foragent's stateful
-    // one that actually cancels the running browser task via
-    // InFlightTaskRegistry. Last AddScoped wins, so this call after
-    // AddA2A above shadows the framework default.
-    agent.HandleMessage<AgentTaskCancelRequest, ForagentCancelHandler>();
 });
 
 builder.Services.AddForagentBrowser();
 
 // ── Credentials ─────────────────────────────────────────────────────────────
 // In-memory broker bound to the "Credentials" config section (populated via
-// user-secrets in dev). Production deployments should swap in a k8s-secrets /
-// vault broker; tracked in docs/framework-feedback.md step 4.
+// user-secrets in dev). Production deployments swap in the k8s-secrets
+// broker (spec §6.3, step 13).
 builder.Services.AddForagentCredentials(builder.Configuration);
 
-// ── HTTP A2A gateway (in-process) ────────────────────────────────────────────
+// ── MCP server (streamable HTTP + Tasks), behind API-key auth ──────────────
 
-builder.Services.Configure<Dictionary<string, ApiKeyEntry>>(
-    builder.Configuration.GetSection("ApiKeys"));
-
-builder.Services.AddA2AApiKeyAuthentication();
-builder.Services.AddA2AHttpGateway(opts =>
-{
-    gatewaySection.Bind(opts);
-    // Agent card for HTTP discovery is sourced from the registered capabilities,
-    // not from appsettings — avoids maintaining two copies of the skill list.
-    opts.Skills = [.. ForagentCapabilities.Skills
-        .Select(s => new GatewaySkillConfig { Id = s.Id, Name = s.Name, Description = s.Description })];
-});
+builder.Services.AddHealthChecks();
+builder.Services.AddForagentMcpServer(builder.Configuration);
 
 var app = builder.Build();
 
 app.UseAuthentication();
 app.UseAuthorization();
-app.MapA2AHttpGateway();
-app.MapGet("/health", () => Results.Ok("ok"));
+app.MapHealthChecks("/health");
+app.MapForagentMcp();
 
 app.Logger.LogInformation(
-    "Foragent starting — HTTP A2A on {Urls}, bus identity '{Identity}'",
-    string.Join(", ", app.Urls.DefaultIfEmpty("(default)")), agentName);
+    "Foragent starting — MCP at {Path} on {Urls}",
+    ForagentMcpServiceCollectionExtensions.McpPath,
+    string.Join(", ", app.Urls.DefaultIfEmpty("(default)")));
 
 if (embeddingsConfigured)
 {

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Foragent.Capabilities;
 using Foragent.Capabilities.Forms;
 using Foragent.Credentials;
 using Microsoft.AspNetCore.Builder;
@@ -6,15 +7,13 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
-using RockBot.A2A;
 using RockBot.Host;
-using RockBot.Messaging;
 using Xunit;
 
 namespace Foragent.Browser.Tests;
 
 /// <summary>
-/// Step 8 end-to-end: drive <c>learn-form-schema</c> + <c>execute-form-batch</c>
+/// Step 8 end-to-end: drive <c>learn_form_schema</c> + <c>execute_form_batch</c>
 /// against a real Kestrel-hosted form with real Chromium. No LLM required —
 /// the form has no select/radio fields, so the <see cref="FormSchemaEnricher"/>
 /// short-circuits without calling a chat client.
@@ -55,22 +54,16 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
         var skills = new InMemorySkillStore();
         var learn = BuildLearn(skills);
 
-        var learnResult = await learn.ExecuteAsync(
-            FormRequest("learn-form-schema", $$"""
-                {
-                  "url": "{{server.BaseUrl}}/contact",
-                  "allowedHosts": ["127.0.0.1"]
-                }
-                """),
-            BuildContext());
+        var (learnInput, learnError) = LearnFormSchemaInput.Create($"{server.BaseUrl}/contact", ["127.0.0.1"]);
+        Assert.Null(learnError);
+        var learnOutcome = await learn.ExecuteAsync(learnInput!, NullTaskInteraction.Instance, CancellationToken.None);
 
-        Assert.Equal(AgentTaskState.Completed, learnResult.State);
-        using var learnDoc = JsonDocument.Parse(TextOf(learnResult));
-        Assert.Equal("done", learnDoc.RootElement.GetProperty("status").GetString());
-        var skillName = learnDoc.RootElement.GetProperty("skillName").GetString()!;
+        Assert.False(learnOutcome.IsError, learnOutcome.Error);
+        Assert.Equal("done", learnOutcome.Value!.Status);
+        var skillName = learnOutcome.Value.SkillName;
         Assert.True(skills.HasResource(skillName, "schema.json"));
 
-        // Schema round-trips to the shape execute-form-batch expects.
+        // Schema round-trips to the shape execute_form_batch expects.
         var resourceJson = skills.GetResource(skillName, "schema.json")!;
         var schema = FormSchema.Deserialize(resourceJson);
         Assert.Contains(schema.Fields, f => f.Name == "email" && f.Type == FormFieldType.Email && f.Required);
@@ -78,24 +71,22 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
         Assert.Equal("#submit", schema.SubmitSelector);
 
         var execute = BuildExecute(skills);
-        var executeResult = await execute.ExecuteAsync(
-            FormRequest("execute-form-batch", $$"""
-                {
-                  "schemaRef": "{{skillName}}",
-                  "allowedHosts": ["127.0.0.1"],
-                  "successIndicator": ".thanks",
-                  "rows": [
-                    {"email":"a@example.com","message":"hello"},
-                    {"email":"b@example.com","message":"world"}
-                  ]
-                }
-                """),
-            BuildContext());
+        var (executeInput, executeError) = ExecuteFormBatchInput.Create(
+            schemaRef: skillName,
+            schema: null,
+            rows:
+            [
+                Row("""{"email":"a@example.com","message":"hello"}"""),
+                Row("""{"email":"b@example.com","message":"world"}""")
+            ],
+            allowedHosts: ["127.0.0.1"],
+            successIndicator: ".thanks");
+        Assert.Null(executeError);
+        var executeOutcome = await execute.ExecuteAsync(executeInput!, NullTaskInteraction.Instance, CancellationToken.None);
 
-        Assert.Equal(AgentTaskState.Completed, executeResult.State);
-        using var execDoc = JsonDocument.Parse(TextOf(executeResult));
-        Assert.Equal("done", execDoc.RootElement.GetProperty("status").GetString());
-        Assert.Equal(2, execDoc.RootElement.GetProperty("successCount").GetInt32());
+        Assert.False(executeOutcome.IsError, executeOutcome.Error);
+        Assert.Equal("done", executeOutcome.Value!.Status);
+        Assert.Equal(2, executeOutcome.Value.SuccessCount);
         Assert.Equal(2, submissions.Count);
         Assert.Equal("a@example.com|hello", submissions[0]);
         Assert.Equal("b@example.com|world", submissions[1]);
@@ -120,38 +111,11 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
             skills,
             NullLogger<ExecuteFormBatchCapability>.Instance);
 
-    private static AgentTaskRequest FormRequest(string skill, string json) => new()
+    private static JsonElement Row(string json)
     {
-        TaskId = Guid.NewGuid().ToString(),
-        Skill = skill,
-        Message = new AgentMessage
-        {
-            Role = "user",
-            Parts = [new AgentMessagePart { Kind = "text", Text = json }]
-        }
-    };
-
-    private static AgentTaskContext BuildContext()
-    {
-        var envelope = MessageEnvelope.Create(
-            messageType: typeof(AgentTaskRequest).FullName!,
-            body: ReadOnlyMemory<byte>.Empty,
-            source: "test");
-        return new AgentTaskContext
-        {
-            MessageContext = new MessageHandlerContext
-            {
-                Envelope = envelope,
-                Agent = new AgentIdentity("Foragent"),
-                Services = new ServiceCollection().BuildServiceProvider(),
-                CancellationToken = CancellationToken.None
-            },
-            PublishStatus = (_, _) => Task.CompletedTask
-        };
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.Clone();
     }
-
-    private static string TextOf(AgentTaskResult result) =>
-        result.Message?.Parts.FirstOrDefault(p => p.Kind == "text")?.Text ?? string.Empty;
 
     private static async Task<SiteHost> StartSiteAsync(Action<WebApplication> configure)
     {

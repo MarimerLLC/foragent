@@ -4,8 +4,8 @@ using System.Text.Json.Serialization;
 namespace Foragent.Capabilities.Forms;
 
 /// <summary>
-/// Typed schema for a web form produced by <c>learn-form-schema</c> (spec §5.2)
-/// and consumed by <c>execute-form-batch</c>. Persisted as a
+/// Typed schema for a web form produced by <c>learn_form_schema</c> (spec §5.2)
+/// and consumed by <c>execute_form_batch</c>. Persisted as a
 /// <see cref="RockBot.Host.SkillResourceType.JsonSchema"/> resource attached to
 /// a <see cref="RockBot.Host.Skill"/> named <c>sites/{host}/forms/{slug}</c>.
 ///
@@ -45,7 +45,7 @@ public sealed record FormSchema(
 
 /// <summary>
 /// One field in a <see cref="FormSchema"/>. <see cref="Selector"/> is a
-/// Playwright-dialect CSS selector — the concrete hook <c>execute-form-batch</c>
+/// Playwright-dialect CSS selector — the concrete hook <c>execute_form_batch</c>
 /// uses to reach the input. <see cref="Name"/> is the JSON key callers put
 /// values under when they build rows for a batch.
 /// </summary>

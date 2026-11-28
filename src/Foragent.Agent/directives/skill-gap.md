@@ -6,7 +6,7 @@ priming or future dream passes can close it.
 
 ## Inputs
 
-You will be given the recent `browser-task` traces where the outcome
+You will be given the recent `browser_task` traces where the outcome
 was either:
 
 - `failed` (planner called `fail()`), or

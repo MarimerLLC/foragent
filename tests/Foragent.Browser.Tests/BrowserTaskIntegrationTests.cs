@@ -1,5 +1,5 @@
 using System.ClientModel;
-using System.Text.Json;
+using Foragent.Capabilities;
 using Foragent.Capabilities.BrowserTask;
 using Foragent.Credentials;
 using Microsoft.AspNetCore.Builder;
@@ -8,10 +8,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenAI;
-using RockBot.A2A;
 using RockBot.Host;
-using RockBot.Llm;
-using RockBot.Messaging;
 using Xunit;
 
 namespace Foragent.Browser.Tests;
@@ -31,7 +28,7 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
     public async Task ClickThrough_FindsDestinationText()
     {
         var config = LlmConfig.FromEnvironment();
-        Skip.If(config is null, "FORAGENT_LLM_* env vars not set — skipping browser-task benchmark.");
+        Skip.If(config is null, "FORAGENT_LLM_* env vars not set — skipping browser_task benchmark.");
 
         await using var server = await StartSiteAsync(app =>
         {
@@ -46,15 +43,11 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
         });
 
         var capability = BuildCapability(config!);
-        var request = Request("""
-            {"intent":"Starting from the home page, click the See details link and report the secret token shown on the destination page as the result.",
-             "url":"%URL%/",
-             "allowedHosts":["127.0.0.1"],
-             "maxSteps":20}
-            """.Replace("%URL%", server.BaseUrl));
-
-        var result = await capability.ExecuteAsync(request, BuildContext());
-        var payload = ParsePayload(result);
+        var payload = await RunAsync(
+            capability,
+            "Starting from the home page, click the See details link and report the secret token shown on the destination page as the result.",
+            $"{server.BaseUrl}/",
+            maxSteps: 20);
 
         Assert.Equal("done", payload.Status);
         Assert.Contains("SECRET-TOKEN-42", payload.Result ?? payload.Summary ?? string.Empty);
@@ -64,7 +57,7 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
     public async Task FormSubmit_ReportsConfirmationMessage()
     {
         var config = LlmConfig.FromEnvironment();
-        Skip.If(config is null, "FORAGENT_LLM_* env vars not set — skipping browser-task benchmark.");
+        Skip.If(config is null, "FORAGENT_LLM_* env vars not set — skipping browser_task benchmark.");
 
         await using var server = await StartSiteAsync(app =>
         {
@@ -91,15 +84,11 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
         });
 
         var capability = BuildCapability(config!);
-        var request = Request("""
-            {"intent":"Fill the contact form with name 'Rocky' and message 'Hello from step 6', submit it, and report the confirmation headline you see next.",
-             "url":"%URL%/form",
-             "allowedHosts":["127.0.0.1"],
-             "maxSteps":20}
-            """.Replace("%URL%", server.BaseUrl));
-
-        var result = await capability.ExecuteAsync(request, BuildContext());
-        var payload = ParsePayload(result);
+        var payload = await RunAsync(
+            capability,
+            "Fill the contact form with name 'Rocky' and message 'Hello from step 6', submit it, and report the confirmation headline you see next.",
+            $"{server.BaseUrl}/form",
+            maxSteps: 20);
 
         Assert.Equal("done", payload.Status);
         var combined = (payload.Result ?? string.Empty) + " " + (payload.Summary ?? string.Empty);
@@ -111,7 +100,7 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
     public async Task MultiPageNav_ReadsNestedContent()
     {
         var config = LlmConfig.FromEnvironment();
-        Skip.If(config is null, "FORAGENT_LLM_* env vars not set — skipping browser-task benchmark.");
+        Skip.If(config is null, "FORAGENT_LLM_* env vars not set — skipping browser_task benchmark.");
 
         await using var server = await StartSiteAsync(app =>
         {
@@ -137,15 +126,11 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
         });
 
         var capability = BuildCapability(config!);
-        var request = Request("""
-            {"intent":"Starting from the docs index, navigate into Intro and then into its Chapter 2, and return the strong-emphasised answer word you find there.",
-             "url":"%URL%/",
-             "allowedHosts":["127.0.0.1"],
-             "maxSteps":30}
-            """.Replace("%URL%", server.BaseUrl));
-
-        var result = await capability.ExecuteAsync(request, BuildContext());
-        var payload = ParsePayload(result);
+        var payload = await RunAsync(
+            capability,
+            "Starting from the docs index, navigate into Intro and then into its Chapter 2, and return the strong-emphasised answer word you find there.",
+            $"{server.BaseUrl}/",
+            maxSteps: 30);
 
         Assert.Equal("done", payload.Status);
         Assert.Contains("FORTY-TWO", (payload.Result ?? string.Empty) + (payload.Summary ?? string.Empty));
@@ -209,49 +194,15 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
             Task.FromResult<IReadOnlyList<string>>([]);
     }
 
-    private static AgentTaskRequest Request(string json) => new()
+    private static async Task<BrowserTaskResult> RunAsync(
+        BrowserTaskCapability capability, string intent, string url, int maxSteps)
     {
-        TaskId = Guid.NewGuid().ToString(),
-        Skill = BrowserTaskCapability.SkillDefinition.Id,
-        Message = new AgentMessage
-        {
-            Role = "user",
-            Parts = [new AgentMessagePart { Kind = "text", Text = json }]
-        }
-    };
-
-    private static AgentTaskContext BuildContext()
-    {
-        var envelope = MessageEnvelope.Create(
-            messageType: typeof(AgentTaskRequest).FullName!,
-            body: ReadOnlyMemory<byte>.Empty,
-            source: "test");
-        var messageContext = new MessageHandlerContext
-        {
-            Envelope = envelope,
-            Agent = new AgentIdentity("Foragent"),
-            Services = new ServiceCollection().BuildServiceProvider(),
-            CancellationToken = CancellationToken.None
-        };
-        return new AgentTaskContext
-        {
-            MessageContext = messageContext,
-            PublishStatus = (_, _) => Task.CompletedTask
-        };
+        var (input, error) = BrowserTaskInput.Create(intent, ["127.0.0.1"], url, maxSteps: maxSteps);
+        Assert.Null(error);
+        var outcome = await capability.ExecuteAsync(input!, NullTaskInteraction.Instance, CancellationToken.None);
+        Assert.False(outcome.IsError, outcome.Error);
+        return outcome.Value!;
     }
-
-    private static TaskPayload ParsePayload(AgentTaskResult result)
-    {
-        var text = result.Message?.Parts.FirstOrDefault(p => p.Kind == "text")?.Text ?? "{}";
-        using var doc = JsonDocument.Parse(text);
-        var r = doc.RootElement;
-        return new TaskPayload(
-            Status: r.TryGetProperty("status", out var s) ? s.GetString() : null,
-            Summary: r.TryGetProperty("summary", out var sm) ? sm.GetString() : null,
-            Result: r.TryGetProperty("result", out var rs) && rs.ValueKind != JsonValueKind.Null
-                ? rs.GetString() : null);
-    }
-
     private static async Task<SiteHost> StartSiteAsync(Action<WebApplication> configure)
     {
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
@@ -270,8 +221,6 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
             .Addresses;
         return new SiteHost(app, addresses.First().TrimEnd('/'));
     }
-
-    private sealed record TaskPayload(string? Status, string? Summary, string? Result);
 
     private sealed record SiteHost(WebApplication App, string BaseUrl) : IAsyncDisposable
     {

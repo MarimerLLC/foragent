@@ -5,7 +5,7 @@ using RockBot.Host;
 namespace Foragent.Capabilities.BrowserTask;
 
 /// <summary>
-/// Retrieves learned site knowledge for a <c>browser-task</c> invocation and
+/// Retrieves learned site knowledge for a <c>browser_task</c> invocation and
 /// formats it as a block for the planner's user prompt (spec §5.6). Queries
 /// both <see cref="ISkillStore"/> and <see cref="ILongTermMemory"/> in
 /// parallel; hybrid BM25 + vector when an <see cref="IEmbeddingGenerator{TInput,TEmbedding}"/>

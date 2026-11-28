@@ -2,16 +2,16 @@ namespace Foragent.Credentials;
 
 /// <summary>
 /// Resolves credential identifiers to credential values inside the Foragent
-/// process. The calling agent passes only the identifier across the A2A
+/// process. The calling agent passes only the identifier across the MCP
 /// boundary (spec §6.2); <see cref="ResolveAsync"/> produces the material that
 /// actually unlocks a browser session.
 /// </summary>
 /// <remarks>
 /// Implementations MUST NOT log credential contents or surface them in
 /// exception messages. Callers (Foragent capabilities) MUST NOT log
-/// <see cref="CredentialReference.Values"/> or include them in A2A responses.
+/// <see cref="CredentialReference.Values"/> or include them in tool results.
 /// Broker queries are expected to be scoped to a single tenant — the tenant
-/// id flows from A2A caller identity, not from request payloads (spec §7.5).
+/// id flows from the authenticated MCP caller, not from tool arguments (spec §7.5).
 /// Tenancy is not yet enforced at the broker interface; see
 /// docs/framework-feedback.md step 4.
 /// </remarks>

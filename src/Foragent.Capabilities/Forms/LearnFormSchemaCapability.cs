@@ -1,8 +1,8 @@
 using System.Text;
+using System.Text.Json.Serialization;
 using Foragent.Browser;
 using Foragent.Credentials;
 using Microsoft.Extensions.Logging;
-using RockBot.A2A;
 using RockBot.Host;
 
 namespace Foragent.Capabilities.Forms;
@@ -22,51 +22,35 @@ public sealed class LearnFormSchemaCapability(
     ICredentialBroker credentialBroker,
     FormSchemaEnricher enricher,
     ISkillStore skillStore,
-    ILogger<LearnFormSchemaCapability> logger) : ICapability
+    ILogger<LearnFormSchemaCapability> logger)
 {
-    public static AgentSkill SkillDefinition { get; } = new()
+    public async Task<CapabilityOutcome<LearnFormSchemaResult>> ExecuteAsync(
+        LearnFormSchemaInput input,
+        ITaskInteraction interaction,
+        CancellationToken ct)
     {
-        Id = "learn-form-schema",
-        Name = "Learn Form Schema",
-        Description = "Navigate to a web form, extract its structure (fields, types, options, validation), and persist it as a reusable skill. "
-            + "PASS INPUT AS AN A2A DATA PART (a structured JSON object), not as prose inside the text message. "
-            + "When calling via RockBot's invoke_agent, populate the 'data' parameter with this object. "
-            + "Fields: {\"url\":\"https://...\",\"allowedHosts\":[\"host\"],\"formSelector\":\"optional CSS selector\",\"credentialId\":\"optional\",\"skillName\":\"optional override\",\"intent\":\"optional prose\"}. "
-            + "'url' and 'allowedHosts' are REQUIRED (spec §7.1). "
-            + "Returns the typed form schema plus the skill name it was persisted under."
-    };
-
-    public string SkillId => SkillDefinition.Id;
-    public AgentSkill Skill => SkillDefinition;
-
-    public async Task<AgentTaskResult> ExecuteAsync(AgentTaskRequest request, AgentTaskContext context)
-    {
-        var ct = context.MessageContext.CancellationToken;
-        var input = LearnFormSchemaInput.Parse(request);
-        if (input.Error is not null)
-            return CapabilityResult.Error(request, input.Error);
-
         // credentialId is accepted for future use (authenticated forms); resolve
         // to fail fast and audit-log access if supplied. Not consumed by the
-        // scan itself — the caller should pre-authenticate via browser-task and
-        // rely on storage-state (spec §6.5, deferred) to reach the form.
-        if (!string.IsNullOrWhiteSpace(input.CredentialId))
+        // scan itself — the caller should pre-authenticate via browser_task and
+        // rely on storage-state (spec §6.5, step 12) to reach the form.
+        if (input.CredentialId is not null)
         {
             try
             {
-                _ = await credentialBroker.ResolveAsync(input.CredentialId!, ct);
+                _ = await credentialBroker.ResolveAsync(input.CredentialId, ct);
             }
             catch (CredentialNotFoundException ex)
             {
-                return CapabilityResult.Error(request, $"Credential '{ex.CredentialId}' is not configured.");
+                return Fail($"Credential '{ex.CredentialId}' is not configured.");
             }
         }
 
         FormSchema schema;
         try
         {
-            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist!.IsAllowed, ct);
-            await using var page = await session.OpenPageAsync(input.Url!, ct);
+            await interaction.ReportProgressAsync($"Opening {input.Url.Host}", cancellationToken: ct);
+            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, ct);
+            await using var page = await session.OpenPageAsync(input.Url, ct);
 
             var selector = string.IsNullOrWhiteSpace(input.FormSelector) ? "form" : input.FormSelector!;
             try
@@ -75,16 +59,18 @@ public sealed class LearnFormSchemaCapability(
             }
             catch (TimeoutException)
             {
-                return CapabilityResult.Error(request, $"No form matching '{selector}' appeared within 15s.");
+                return Fail($"No form matching '{selector}' appeared within 15s.");
             }
 
+            await interaction.ReportProgressAsync("Scanning form", cancellationToken: ct);
             var scan = await page.ScanFormAsync(input.FormSelector, ct);
             if (scan is null)
-                return CapabilityResult.Error(request, $"No form matching '{selector}' was found on {input.Url}.");
+                return Fail($"No form matching '{selector}' was found on {input.Url}.");
             if (scan.Fields.Count == 0)
-                return CapabilityResult.Error(request, $"The form at {input.Url} had no recognizable input fields.");
+                return Fail($"The form at {input.Url} had no recognizable input fields.");
 
             var deterministic = FormSchemaMapper.Map(scan);
+            await interaction.ReportProgressAsync("Inferring field dependencies", cancellationToken: ct);
             schema = await enricher.EnrichAsync(deterministic, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -93,11 +79,11 @@ public sealed class LearnFormSchemaCapability(
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "learn-form-schema failed for {Url}", input.Url);
-            return CapabilityResult.Error(request, $"Form scan failed: {ex.Message}");
+            logger.LogWarning(ex, "learn_form_schema failed for {Url}", LogSafe.Url(input.Url));
+            return Fail($"Form scan failed: {ex.Message}");
         }
 
-        var skillName = input.SkillName ?? DeriveSkillName(input.Url!, input.Intent);
+        var skillName = input.SkillName ?? DeriveSkillName(input.Url, input.Intent);
         try
         {
             await PersistAsync(skillName, schema, input.Intent, ct);
@@ -110,16 +96,11 @@ public sealed class LearnFormSchemaCapability(
             logger.LogWarning(ex, "Failed to persist skill '{SkillName}'; returning schema inline anyway.", skillName);
         }
 
-        var payload = new
-        {
-            status = "done",
-            skillName,
-            schema
-        };
-        return CapabilityResult.Completed(
-            request,
-            System.Text.Json.JsonSerializer.Serialize(payload, FormSchema.SerializerOptions));
+        return new LearnFormSchemaResult("done", skillName, schema);
     }
+
+    private static CapabilityOutcome<LearnFormSchemaResult> Fail(string error) =>
+        CapabilityOutcome<LearnFormSchemaResult>.Fail(error);
 
     private async Task PersistAsync(string skillName, FormSchema schema, string? intent, CancellationToken ct)
     {
@@ -194,7 +175,7 @@ public sealed class LearnFormSchemaCapability(
         }
 
         sb.AppendLine();
-        sb.AppendLine("The typed schema lives in the `schema.json` resource attached to this skill — that is the file `execute-form-batch` consumes.");
+        sb.AppendLine("The typed schema lives in the `schema.json` resource attached to this skill — that is the file `execute_form_batch` consumes.");
         return sb.ToString();
     }
 
@@ -238,3 +219,13 @@ public sealed class LearnFormSchemaCapability(
         return sb.ToString().Trim('-');
     }
 }
+
+/// <summary>
+/// Outcome of <c>learn_form_schema</c>: the typed schema for caller review
+/// plus the skill name it was persisted under (pass it to
+/// <c>execute_form_batch</c> as <c>schemaRef</c>).
+/// </summary>
+public sealed record LearnFormSchemaResult(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("skillName")] string SkillName,
+    [property: JsonPropertyName("schema")] FormSchema Schema);

@@ -54,7 +54,7 @@ public sealed class CredentialReference
         return new CredentialReference(id, kind, encoded);
     }
 
-    /// <summary>The opaque identifier the caller passed over A2A.</summary>
+    /// <summary>The opaque identifier the caller passed as <c>credentialId</c>.</summary>
     public string Id { get; }
 
     /// <summary>
@@ -67,7 +67,7 @@ public sealed class CredentialReference
 
     /// <summary>
     /// Credential material. Never log this dictionary, never include it in
-    /// A2A messages, never include it in exception messages.
+    /// tool results or progress, never include it in exception messages.
     /// </summary>
     public IReadOnlyDictionary<string, ReadOnlyMemory<byte>> Values { get; }
 

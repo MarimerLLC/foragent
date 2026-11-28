@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "foragent": {
+      "type": "streamable-http",
+      "url": "http://foragent:8080/mcp",
+      "headers": {
+        "X-Api-Key": "rockbot-calls-foragent"
+      },
+      "tasks": true
+    }
+  }
+}

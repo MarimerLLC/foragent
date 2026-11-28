@@ -62,8 +62,8 @@ internal sealed class BskySeedSkillService(
         Even with an app password, bsky occasionally prompts for an emailed
         6-digit code when signing in from a fresh context. If you see a
         screen asking for a code, stop and call `fail` — 2FA is handled by
-        the caller, not by the planner. A future capability may surface
-        this as an A2A `input-required` state.
+        the caller, not by the planner. A later step adds a human takeover
+        of the browser for exactly this case (spec §6.6).
 
         ## Composing a post after login
 

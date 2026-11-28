@@ -722,3 +722,139 @@ validation that didn't actually work without them.
   softened upstream in 0.9.14 (removing the "most agents only
   understand text" steer) to help with this — consumers should
   upgrade when available.
+
+## Step 10 — MCP transport (spec v0.3)
+
+Foragent moved from A2A to MCP (MarimerLLC/foragent#16) and from RockBot
+`0.9.*` to `0.19.*` in the same step. The MCP server is the
+ModelContextProtocol C# SDK (`ModelContextProtocol.AspNetCore` +
+`ModelContextProtocol.Extensions.Tasks` 2.4), hosted alongside the RockBot
+agent host, following RockBot's own `RockBot.ResearchAgent`: stateless
+streamable HTTP, an in-memory task store, in-process messaging.
+
+### What was deleted
+
+- `ForagentTaskHandler`, `ForagentCancelHandler`, `InFlightTaskRegistry`
+  and the static `ForagentCapabilities.Skills` / `AgentSkill` metadata.
+  MCP cancellation (`notifications/cancelled`, task cancel) arrives as the
+  tool method's `CancellationToken`, so the step-9 cancel-registry pattern
+  above is no longer needed.
+- The A2A HTTP gateway, its API-key auth, and the RabbitMQ bus
+  subscription. Foragent uses `AddRockBotInProcessMessaging()`.
+- The DataPart / JSON-in-text / metadata input parsing. MCP binds typed
+  arguments from the tool's input schema, which removes the whole class of
+  "caller LLM stringified the JSON" problems from step 9.
+
+### Framework observations (0.9 → 0.19)
+
+- **The upgrade itself was small.** `ISkillStore`, `Skill`,
+  `ILongTermMemory`, `MemorySearchCriteria`, `WithSkills`,
+  `WithLongTermMemory`, `WithDreaming` and `AddRockBotTieredChatClients`
+  all kept compatible signatures. The only compile break was
+  `DreamOptions.ProtectedSkillPrefixes`, removed in RockBot 0.10.45
+  (#377). Foragent had it set to `[]`, so dropping the line changes
+  nothing.
+- **`AddRockBotTieredChatClients` now requires `IWorkingMemory`** — it
+  resolves it while building the wrapped clients, on the first tool call
+  rather than at startup. Without `agent.WithWorkingMemory()` the host
+  starts, serves `tools/list`, and then every `browser_task` call fails
+  with "No service for type 'RockBot.Host.IWorkingMemory'". Found by a
+  live smoke test, not by unit tests (which wire their own chat client).
+  Fix: `agent.WithWorkingMemory()`. Foragent now has
+  `ForagentHostSmokeTests` (in `Foragent.Browser.Tests`), which boots
+  the real `Program` and calls `browser_task` over MCP, so a
+  registration that only `Program.cs` makes is under test.
+  Framework-level suggestion: have the tiered-client registration fail
+  at registration (or document the dependency), or register a working
+  memory itself.
+- **The host registers services a non-RockBot-agent consumer can't
+  satisfy.** `CapabilityClaimVerifier` needs `IToolRegistry`,
+  `AgentContextBuilder` needs `ProfileHolder`, `AgentLoopRunner` needs
+  `IWorkingMemory`. Foragent never resolves them, but ASP.NET's
+  Development-mode `ValidateOnBuild` refuses to start, and `dotnet run`
+  uses the Development profile. Foragent turns off `ValidateOnBuild`
+  (keeping `ValidateScopes`) with a comment. Framework-level suggestion:
+  register those only from the builder methods that bring their
+  dependencies (`AddToolHandler`, `WithProfile`, …), so a lean consumer's
+  container validates.
+- **The function-invoking chat client logs tool arguments verbatim.**
+  `RockBotFunctionInvokingChatClient` logs
+  `Executing tool {Name}(callId, args={Args})` and
+  `Tool {Name} returned …: {Result}` at Information, with
+  `AgentLoopRunner.FormatArgsForLog` rendering every argument value. For
+  Foragent's planner, `type(ref, text)` carries whatever it types (a
+  password, in a credentialed flow), and results carry page content.
+  That breaks spec §7.4. Foragent can't patch the framework (§8.4), so
+  `Program.cs` filters that category to Warning (its warnings carry no
+  arguments). Framework-level suggestion: a redaction hook (per-tool or
+  per-parameter "sensitive" marking, or an `IToolArgumentRedactor`) so
+  consumers keep the useful log lines without the values. Worth an issue
+  on rockbot.
+- **`FileToolCallLog` defaults under the binary directory.** Its
+  `BasePath` resolves against `AgentProfileOptions.BasePath`, which for
+  Foragent is the `directives` folder next to the binary, and it creates
+  the directory when the log is first resolved. That works locally but
+  not in a container whose app directory isn't writable. It records only
+  RockBot agent-loop sessions (`ToolCallSessionContext.SessionId`), which
+  Foragent doesn't run, so nothing is written. Foragent points it at
+  `ForagentMemory:ToolCallLogPath` (default `data/tool-call-log`).
+- **`InboundNotificationService` isn't safe to stop after disposal.** Its
+  `StopAsync` calls `_cts.Cancel()` on a token source that `Dispose`
+  already disposed. Production stops once, so this is harmless there,
+  but under `WebApplicationFactory` (where `app.Run()` stops and
+  disposes the host and the factory then stops it again) it throws
+  `ObjectDisposedException` on teardown. `ForagentHostSmokeTests`
+  tolerates exactly that exception. Framework-level suggestion: guard
+  `StopAsync` with a disposed flag.
+- **MCP SDK (not RockBot): tasks aren't tenant-scoped.** `IMcpTaskStore`
+  has no owner concept and its methods take no principal, and in a
+  stateless server any authenticated caller holding a task id could
+  `tasks/get` another tenant's result or `tasks/cancel` its run. Worse,
+  the SDK's `tasks/cancel` handler cancels the running execution
+  directly, so a store wrapper alone can't stop it. Foragent's
+  `TenantScopedMcpTaskStore` records the creating tenant (via
+  `IHttpContextAccessor`, which must be registered for ASP.NET to
+  populate it), and an incoming message filter rejects
+  `tasks/get|update|cancel` for other tenants' tasks before the SDK
+  handles them. RockBot's ResearchAgent has the same exposure if it ever
+  serves more than one caller. Worth raising upstream (an owner hook on
+  `IMcpTaskStore`).
+- **MCP SDK: output schemas and payloads need the same serializer
+  options.** The SDK generates `outputSchema` from the options passed to
+  `WithTools`; serializing `structuredContent` with different options
+  (camelCase enums, omitted nulls) produced a payload the schema didn't
+  describe. Foragent uses one `ToolJsonOptions` for both.
+- **Hosting an MCP server on the framework works the way ResearchAgent
+  shows.** `AddRockBotHost` + `AddRockBotInProcessMessaging` +
+  `AddMcpServer().WithHttpTransport(o => o.Stateless = true).WithTasks(…)`
+  needed no framework change. RockBot pins the MCP SDK at 2.2.0; Foragent
+  is on 2.4, with no conflict, since nothing in RockBot.Host references
+  the SDK.
+
+### Found while testing (not framework)
+
+- **`AddForagentCredentials` never bound credentials from
+  configuration.** It bound the `Credentials` section onto
+  `InMemoryCredentialBrokerOptions`, so the documented shape
+  `Credentials:{id}:Kind` would only have bound as
+  `Credentials:Credentials:{id}`. Every documented user-secrets and
+  docker-compose credential was invisible. v0.2 only resolved ids to fail
+  fast, and the broker tests built the options in code, so it never
+  showed. Now the section binds into the dictionary, with a test on the
+  documented shape.
+
+### Verification
+
+- 81 unit tests in `Foragent.Agent.Tests`, including an in-process MCP
+  harness (real Kestrel, real MCP client) covering annotations, 401 on a
+  missing or wrong key, Bearer auth, API-key reload, plain and task-mode
+  calls, cross-tenant task isolation, progress, structured content that
+  matches the output schema, argument binding for rows and inline
+  schemas (including non-object rows), resources, cancellation, and
+  canary-secret absence.
+- `ForagentHostSmokeTests`: the real `Program` with real Chromium and an
+  unreachable LLM, driven over MCP.
+- A manual run of `samples/Foragent.Sample.Console` against
+  `dotnet run`: tools listed with annotations, the credential catalog
+  read, and `browser_task` returned a clean error for the unreachable
+  model, with the canary secret absent from output and logs.

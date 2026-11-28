@@ -6,7 +6,7 @@ namespace Foragent.Capabilities.Forms;
 /// Pure mapping from the browser-layer <see cref="FormScan"/> (raw HTML
 /// attributes) to the wire-level <see cref="FormSchema"/> (typed fields the
 /// capability contract exposes). No LLM, no I/O — the floor that
-/// <c>learn-form-schema</c> can always produce even when enrichment fails.
+/// <c>learn_form_schema</c> can always produce even when enrichment fails.
 /// </summary>
 internal static class FormSchemaMapper
 {

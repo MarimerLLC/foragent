@@ -1,10 +1,9 @@
-using System.Text.Json;
 using Foragent.Browser;
+using Foragent.Capabilities;
 using Foragent.Capabilities.Forms;
 using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
-using RockBot.A2A;
 using RockBot.Host;
 using Xunit;
 
@@ -13,98 +12,57 @@ namespace Foragent.Agent.Tests.Forms;
 public class LearnFormSchemaCapabilityTests
 {
     [Fact]
-    public async Task RejectsInput_WhenUrlMissing()
+    public void Create_RejectsMissingUrl()
     {
-        var (cap, _, _) = Build();
-        var (ctx, _) = TestContext.Build();
-
-        var result = await cap.ExecuteAsync(
-            TestContext.Request("learn-form-schema", """{"allowedHosts":["example.com"]}"""),
-            ctx);
-
-        Assert.Contains("url", TestContext.TextOf(result));
+        var (input, error) = LearnFormSchemaInput.Create(null, ["example.com"]);
+        Assert.Null(input);
+        Assert.Contains("url", error);
     }
 
     [Fact]
-    public async Task RejectsInput_WhenAllowlistMissing()
+    public void Create_RejectsMissingAllowlist()
     {
-        var (cap, _, _) = Build();
-        var (ctx, _) = TestContext.Build();
-
-        var result = await cap.ExecuteAsync(
-            TestContext.Request("learn-form-schema", """{"url":"https://example.com/form"}"""),
-            ctx);
-
-        Assert.Contains("allowedHosts", TestContext.TextOf(result));
+        var (input, error) = LearnFormSchemaInput.Create("https://example.com/form", null);
+        Assert.Null(input);
+        Assert.Contains("allowedHosts", error);
     }
 
     [Fact]
-    public async Task AcceptsStructuredInput_OnDataPart()
+    public void Create_RejectsUrlOffAllowlist()
     {
-        var scan = SampleScan();
-        var (cap, factory, skills) = Build();
-        var page = new StubBrowserPage { FormScan = scan };
-        factory.PageResponder = (_, _) => Task.FromResult<IBrowserPage>(page);
-        var (ctx, _) = TestContext.Build();
-
-        var result = await cap.ExecuteAsync(
-            TestContext.RequestWithData(
-                "learn-form-schema",
-                dataJson: """{"url":"https://example.com/contact","allowedHosts":["example.com"]}""",
-                text: "Learn the schema of the contact form."),
-            ctx);
-
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("done", doc.RootElement.GetProperty("status").GetString());
-        var skillName = doc.RootElement.GetProperty("skillName").GetString()!;
-        Assert.StartsWith("sites/example-com/forms/", skillName);
-    }
-
-    [Fact]
-    public async Task RejectsInput_WhenUrlOffAllowlist()
-    {
-        var (cap, _, _) = Build();
-        var (ctx, _) = TestContext.Build();
-
-        var result = await cap.ExecuteAsync(
-            TestContext.Request("learn-form-schema",
-                """{"url":"https://evil.example/","allowedHosts":["example.com"]}"""),
-            ctx);
-
-        Assert.Contains("not in the allowlist", TestContext.TextOf(result));
+        var (input, error) = LearnFormSchemaInput.Create("https://evil.example/", ["example.com"]);
+        Assert.Null(input);
+        Assert.Contains("not in the allowlist", error);
     }
 
     [Fact]
     public async Task ReturnsSchema_AndPersistsSkillWithResource()
     {
-        var scan = SampleScan();
         var (cap, factory, skills) = Build();
-        var page = new StubBrowserPage { FormScan = scan };
+        var page = new StubBrowserPage { FormScan = SampleScan() };
         factory.PageResponder = (_, _) => Task.FromResult<IBrowserPage>(page);
-        var (ctx, _) = TestContext.Build();
+        var progress = new ProgressCapture();
 
-        var result = await cap.ExecuteAsync(
-            TestContext.Request("learn-form-schema",
-                """{"url":"https://example.com/contact","allowedHosts":["example.com"]}"""),
-            ctx);
+        var outcome = await RunAsync(cap, "https://example.com/contact", ["example.com"], interaction: progress);
 
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("done", doc.RootElement.GetProperty("status").GetString());
-        var skillName = doc.RootElement.GetProperty("skillName").GetString()!;
-        Assert.StartsWith("sites/example-com/forms/", skillName);
+        Assert.False(outcome.IsError);
+        var result = outcome.Value!;
+        Assert.Equal("done", result.Status);
+        Assert.StartsWith("sites/example-com/forms/", result.SkillName);
+        Assert.Equal(2, result.Schema.Fields.Count);
 
-        var saved = skills.Saved[skillName];
+        var saved = skills.Saved[result.SkillName];
         Assert.NotNull(saved.Manifest);
         Assert.Contains(saved.Manifest!, r => r.Filename == "schema.json" && r.Type == SkillResourceType.JsonSchema);
 
         // Resource content round-trips as a FormSchema.
-        var resourceJson = skills.Resources[skillName]["schema.json"];
+        var resourceJson = skills.Resources[result.SkillName]["schema.json"];
         var roundtrip = FormSchema.Deserialize(resourceJson);
         Assert.Equal(2, roundtrip.Fields.Count);
         Assert.Contains(roundtrip.Fields, f => f.Name == "email" && f.Type == FormFieldType.Email && f.Required);
         Assert.Contains(roundtrip.Fields, f => f.Name == "message" && f.Type == FormFieldType.TextArea);
+
+        Assert.Contains("Scanning form", progress.Messages);
     }
 
     [Fact]
@@ -113,32 +71,38 @@ public class LearnFormSchemaCapabilityTests
         var (cap, factory, _) = Build();
         var page = new StubBrowserPage { FormScan = null };
         factory.PageResponder = (_, _) => Task.FromResult<IBrowserPage>(page);
-        var (ctx, _) = TestContext.Build();
 
-        var result = await cap.ExecuteAsync(
-            TestContext.Request("learn-form-schema",
-                """{"url":"https://example.com/noform","allowedHosts":["example.com"]}"""),
-            ctx);
+        var outcome = await RunAsync(cap, "https://example.com/noform", ["example.com"]);
 
-        Assert.Contains("No form", TestContext.TextOf(result));
+        Assert.True(outcome.IsError);
+        Assert.Contains("No form", outcome.Error);
     }
 
     [Fact]
-    public async Task MissingCredential_IsReportedWithoutLeakingId()
+    public async Task MissingCredential_IsReported()
     {
         var (cap, _, _) = Build();
-        var (ctx, _) = TestContext.Build();
 
-        var result = await cap.ExecuteAsync(
-            TestContext.Request("learn-form-schema",
-                """{"url":"https://example.com/","allowedHosts":["example.com"],"credentialId":"not-there"}"""),
-            ctx);
+        var outcome = await RunAsync(cap, "https://example.com/", ["example.com"], credentialId: "not-there");
 
-        Assert.Contains("not-there", TestContext.TextOf(result));
-        Assert.Contains("not configured", TestContext.TextOf(result));
+        Assert.True(outcome.IsError);
+        Assert.Contains("not-there", outcome.Error);
+        Assert.Contains("not configured", outcome.Error);
     }
 
-    private static FormScan SampleScan() => new(
+    private static Task<CapabilityOutcome<LearnFormSchemaResult>> RunAsync(
+        LearnFormSchemaCapability cap,
+        string url,
+        string[] allowedHosts,
+        string? credentialId = null,
+        ITaskInteraction? interaction = null)
+    {
+        var (input, error) = LearnFormSchemaInput.Create(url, allowedHosts, credentialId: credentialId);
+        Assert.Null(error);
+        return cap.ExecuteAsync(input!, interaction ?? NullTaskInteraction.Instance, CancellationToken.None);
+    }
+
+    internal static FormScan SampleScan() => new(
         Url: new Uri("https://example.com/contact"),
         FormSelector: "#contact-form",
         SubmitSelector: "#submit",
