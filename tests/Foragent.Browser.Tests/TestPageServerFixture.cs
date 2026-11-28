@@ -75,6 +75,12 @@ public sealed class TestPageServerFixture : IAsyncLifetime
             </body></html>
             """, "text/html"));
 
+        // Step 12: refs reach into frames, so DescribeRefAsync reports the
+        // element's own document.
+        _app.MapGet("/framed", () => Results.Content(
+            """<!doctype html><html><head><title>framed</title></head><body><button>Outer</button><iframe src="/compose" width="600" height="400"></iframe></body></html>""",
+            "text/html"));
+
         _app.MapGet("/set-cookie", (HttpContext ctx) =>
         {
             ctx.Response.Cookies.Append("foragent-session", "kept-across-contexts");

@@ -51,6 +51,32 @@ public class ConfirmationBrowserTests(TestPageServerFixture fixture)
     }
 
     [Fact]
+    public async Task DescribeRef_ReportsTheDocumentAnElementIsIn_IncludingAFrame()
+    {
+        await using var session = await fixture.Factory.CreateSessionAsync(_ => true);
+        await using var page = await session.OpenAgentPageAsync();
+        await page.NavigateAsync(fixture.Url("/framed"));
+        string snapshot = "";
+        Match framed = Match.Empty;
+        // The frame loads after the page; wait for its fields to show up.
+        for (var i = 0; i < 50 && !framed.Success; i++)
+        {
+            snapshot = await page.AriaSnapshotAsync();
+            framed = Regex.Match(snapshot, @"textbox ""Password""[^\n]*\[ref=(f\d+e\d+)\]");
+            if (!framed.Success)
+                await Task.Delay(100);
+        }
+        Assert.True(framed.Success, $"no framed password field in snapshot:\n{snapshot}");
+
+        var inFrame = await page.DescribeRefAsync(framed.Groups[1].Value);
+        var outer = await page.DescribeRefAsync(RefOf(snapshot, "button", "Outer"));
+
+        Assert.Equal("password", inFrame.InputType);
+        Assert.EndsWith("/compose", inFrame.DocumentUrl);
+        Assert.EndsWith("/framed", outer.DocumentUrl);
+    }
+
+    [Fact]
     public async Task ExportedStorageState_SeedsANewContext()
     {
         string state;

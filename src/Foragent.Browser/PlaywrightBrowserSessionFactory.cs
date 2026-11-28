@@ -403,7 +403,8 @@ internal sealed class PlaywrightBrowserAgentPage(
             InputType: Str(raw, "type"),
             FormMethod: Str(raw, "formMethod"),
             Autocomplete: Str(raw, "autocomplete"),
-            Path: Str(raw, "path"));
+            Path: Str(raw, "path"),
+            DocumentUrl: Str(raw, "documentUrl"));
     }
 
     // One pass in the page: accessible name in the usual precedence, the
@@ -448,7 +449,8 @@ internal sealed class PlaywrightBrowserAgentPage(
             }
             path = parts.join('/');
           }
-          return { tag, role, name, type, formMethod, autocomplete: el.getAttribute('autocomplete'), path };
+          return { tag, role, name, type, formMethod, autocomplete: el.getAttribute('autocomplete'), path,
+                   documentUrl: el.ownerDocument.location.href };
         }
         """;
 

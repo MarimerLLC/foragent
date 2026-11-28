@@ -50,14 +50,14 @@ public sealed class BrowserTaskCapability(
           - wait_for(ref, timeoutSeconds?) — wait for an element to be visible.
           - confirm(ref, action, summary) — ask the human to approve a click. Call it immediately before clicking anything that posts, sends, submits, deletes or publishes, after typing everything that click will send.
           - request_takeover(reason) — hand this browser to the human for a step you can't or shouldn't do: a login wall you have no credential for, a captcha, a 2FA prompt. They do it here; when it returns, call snapshot and continue.
-          - fill_credential(ref, field) — only when the task has a credential: type one of its fields (named in the prompt) into an input without you seeing the value.
+        {{FILL_CREDENTIAL_TOOL}}
           - done(summary, result?) — call exactly once when the task is complete. After calling done, return a short final message and DO NOT emit further tool calls.
           - fail(reason) — call if the task cannot be completed. After calling fail, stop emitting tool calls.
 
         Rules:
           - Stay on the allowlisted hosts the caller provided. Off-list navigations are rejected.
           - If an element you want is not in the latest snapshot, re-snapshot rather than guessing a ref.
-          - To sign in, use fill_credential(ref, field) for the login fields. Never type a password, one-time code or other secret with type(), and never put one in a tool argument. A "Log in" / "Sign in" click right after fill_credential needs no confirm.
+        {{SIGN_IN_RULE}}
           - If a captcha, a 2FA or verification-code prompt, a login wall with no credential, or anything else you can't or shouldn't do yourself blocks the task, call request_takeover(reason). Never ask anyone for a password or code.
           - Before clicking anything that posts, sends, submits, deletes or publishes, call confirm(ref, action, summary) for that exact ref, then click it. Typing or navigating after confirm cancels the approval; confirm again. A consequential click without a fresh approval is refused.
           - If confirm or request_takeover says the task ended, that is final: stop calling tools. Do not look for another way to do the same thing.
@@ -65,6 +65,28 @@ public sealed class BrowserTaskCapability(
           - Be efficient: each tool call counts toward a step budget.
           - When the task is done, call done() with a concise summary. If the caller asked for a specific value (e.g. a page title), include it as the result argument.
         """;
+
+    /// <summary>
+    /// The system prompt. <c>fill_credential</c> is described only when the
+    /// task has a credential, because only then is the tool offered.
+    /// </summary>
+    internal static string BuildSystemPrompt(bool hasCredential)
+    {
+        var lines = SystemPrompt.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').ToList();
+        // Placeholders stand alone on their lines; null drops the line.
+        string? Line(string placeholder) => placeholder switch
+        {
+            "{{FILL_CREDENTIAL_TOOL}}" => hasCredential
+                ? "  - fill_credential(ref, field) — type one of the task credential's fields (named in the prompt) into an input without you seeing the value."
+                : null,
+            "{{SIGN_IN_RULE}}" => hasCredential
+                ? "  - To sign in, use fill_credential(ref, field) for the login fields. Never type a password, one-time code or other secret with type(), and never put one in a tool argument. A \"Log in\" / \"Sign in\" click right after fill_credential needs no confirm."
+                : "  - This task has no credential: if it needs a login, call request_takeover so the human signs in. Never type a password, one-time code or other secret with type(), and never put one in a tool argument.",
+            _ => placeholder,
+        };
+        return string.Join('\n', lines.Select(l => l.Trim().StartsWith("{{", StringComparison.Ordinal) ? Line(l.Trim()) : l)
+            .Where(l => l is not null));
+    }
 
     public async Task<CapabilityOutcome<BrowserTaskResult>> ExecuteAsync(
         BrowserTaskInput input,
@@ -140,7 +162,7 @@ public sealed class BrowserTaskCapability(
             var primingText = await priming.BuildAsync(input.Intent, input.Allowlist, linkedCts.Token);
             var messages = new List<ChatMessage>
             {
-                new(ChatRole.System, SystemPrompt),
+                new(ChatRole.System, BuildSystemPrompt(credential is not null)),
                 new(ChatRole.User, BuildUserPrompt(input, credential, savedSessionLoaded, primingText))
             };
 

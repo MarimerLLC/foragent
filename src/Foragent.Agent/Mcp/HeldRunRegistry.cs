@@ -62,11 +62,12 @@ internal sealed class HeldRunRegistry : IDisposable
         string argsHash,
         ProgressSender progress,
         Func<HeldRun, CancellationToken, Task<CallToolResult>> body,
-        McpServer? server = null)
+        McpServer? server = null,
+        bool hasProgressToken = false)
     {
         Prune();
         var run = new HeldRun(NewId(), tenantId, argsHash);
-        var owner = run.TryAttach(progress, server)!;
+        var owner = run.TryAttach(progress, server, hasProgressToken)!;
         _runs[run.RunId] = run;
         _ = Task.Run(() => RunBodyAsync(run, body), CancellationToken.None);
         return (run, owner);
@@ -153,6 +154,7 @@ internal sealed class HeldRun
     private int _round;
     private ProgressSender? _sink;
     private McpServer? _server;
+    private bool _hasProgressToken;
     private object? _owner;
 
     public HeldRun(string runId, string tenantId, string argsHash)
@@ -237,7 +239,7 @@ internal sealed class HeldRun
     /// request is already attached: one request at a time reads the run's
     /// events, and only the owner may detach or cancel it.
     /// </summary>
-    public object? TryAttach(ProgressSender sink, McpServer? server = null)
+    public object? TryAttach(ProgressSender sink, McpServer? server = null, bool hasProgressToken = false)
     {
         lock (_gate)
         {
@@ -246,6 +248,7 @@ internal sealed class HeldRun
             _owner = new object();
             _sink = sink;
             _server = server;
+            _hasProgressToken = hasProgressToken;
             ExpiresAt = DateTimeOffset.MaxValue;
             return _owner;
         }
@@ -304,6 +307,12 @@ internal sealed class HeldRun
     public McpServer? AttachedServer
     {
         get { lock (_gate) return _server; }
+    }
+
+    /// <summary>True when the attached request carries a progress token, so progress reaches it.</summary>
+    public bool AttachedHasProgressToken
+    {
+        get { lock (_gate) return _server is not null && _hasProgressToken; }
     }
 
     private sealed class Pending(int round, string key)

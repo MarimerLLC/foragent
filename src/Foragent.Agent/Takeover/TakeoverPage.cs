@@ -66,18 +66,32 @@ internal static class TakeoverPage
               const status = document.getElementById('status');
               const buttons = [document.getElementById('done'), document.getElementById('cancel')];
               let dw = 1280, dh = 800, finished = false, pendingMove = null;
-              const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + base + '/ws');
-              ws.binaryType = 'blob';
-              const send = (m) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
-              ws.onopen = () => { status.textContent = 'Connected. Finish the step, then press Done.'; };
-              ws.onclose = () => { if (!finished) status.textContent = 'This takeover has ended or the connection closed.'; buttons.forEach(b => b.disabled = true); };
-              ws.onmessage = async (ev) => {
-                if (typeof ev.data === 'string') { const m = JSON.parse(ev.data); if (m.w) { dw = m.w; dh = m.h; } return; }
-                const bmp = await createImageBitmap(ev.data);
-                if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
-                ctx.drawImage(bmp, 0, 0);
-                bmp.close();
+              let ws = null;
+              const send = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+              const connect = () => {
+                ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + base + '/ws');
+                ws.binaryType = 'blob';
+                ws.onopen = () => { status.textContent = 'Connected. Finish the step, then press Done.'; };
+                ws.onclose = () => { if (!finished) status.textContent = 'This takeover has ended or the connection closed.'; buttons.forEach(b => b.disabled = true); };
+                ws.onmessage = async (ev) => {
+                  if (typeof ev.data === 'string') { const m = JSON.parse(ev.data); if (m.w) { dw = m.w; dh = m.h; } return; }
+                  const bmp = await createImageBitmap(ev.data);
+                  if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
+                  ctx.drawImage(bmp, 0, 0);
+                  bmp.close();
+                };
               };
+              // Claim the takeover for this browser first. Only a browser that
+              // runs this script claims it, never a scanner that fetches the link.
+              buttons.forEach(b => b.disabled = true);
+              fetch(base + '/claim', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' })
+                .then((res) => {
+                  if (res.status === 410) { status.textContent = 'This takeover link was already opened in another browser.'; return; }
+                  if (!res.ok) { status.textContent = 'This takeover has ended.'; return; }
+                  buttons.forEach(b => b.disabled = false);
+                  connect();
+                })
+                .catch(() => { status.textContent = 'Could not reach Foragent.'; });
               const pos = (e) => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * dw / r.width, y: (e.clientY - r.top) * dh / r.height }; };
               const btn = (e) => e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
               // Position first, and focus without scrolling: a scroll would move the canvas under the pointer.
@@ -104,7 +118,7 @@ internal static class TakeoverPage
                   if (!res.ok) throw new Error(String(res.status));
                   finished = true;
                   status.textContent = outcome === 'done' ? 'Thanks — Foragent is continuing. You can close this tab.' : 'Foragent will stop this task. You can close this tab.';
-                  ws.close();
+                  if (ws) ws.close();
                 } catch { status.textContent = 'Could not reach Foragent. The takeover may have ended.'; }
               };
               document.getElementById('done').addEventListener('click', () => finish('done'));

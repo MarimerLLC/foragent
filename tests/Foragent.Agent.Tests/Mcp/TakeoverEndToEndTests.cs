@@ -70,6 +70,28 @@ public class TakeoverEndToEndTests
     private static HttpClient Browser(CookieContainer? cookies = null) =>
         new(new HttpClientHandler { CookieContainer = cookies ?? new CookieContainer(), AllowAutoRedirect = false });
 
+    /// <summary>What the page's script does on load: claim the takeover for this browser.</summary>
+    private static Task<HttpResponseMessage> ClaimAsync(
+        HttpClient browser, string url, string? origin = null, string contentType = "application/json")
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url + "/claim")
+        {
+            Content = new StringContent("{}", Encoding.UTF8, contentType),
+        };
+        if (origin is not null)
+            request.Headers.Add("Origin", origin);
+        return browser.SendAsync(request);
+    }
+
+    /// <summary>A human opening the link: the page loads, then its script claims the takeover.</summary>
+    private static async Task OpenAsync(HttpClient browser, string url)
+    {
+        using (var page = await browser.GetAsync(url))
+            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        using var claim = await ClaimAsync(browser, url);
+        Assert.Equal(HttpStatusCode.NoContent, claim.StatusCode);
+    }
+
     private static async Task<HttpStatusCode> CompleteAsync(HttpClient browser, string url, string outcome)
     {
         using var response = await browser.PostAsync(url + "/complete",
@@ -117,7 +139,13 @@ public class TakeoverEndToEndTests
             Assert.Contains(Reason, await page.Content.ReadAsStringAsync());
             Assert.Equal("no-referrer", page.Headers.GetValues("Referrer-Policy").Single());
             Assert.Contains("no-store", page.Headers.CacheControl!.ToString());
-            var setCookie = page.Headers.GetValues("Set-Cookie").Single();
+            // Serving the page claims nothing.
+            Assert.False(page.Headers.Contains("Set-Cookie"));
+        }
+        using (var claim = await ClaimAsync(browser, offer.Url!))
+        {
+            Assert.Equal(HttpStatusCode.NoContent, claim.StatusCode);
+            var setCookie = claim.Headers.GetValues("Set-Cookie").Single();
             Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("samesite=strict", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("path=" + new Uri(offer.Url!).AbsolutePath, setCookie, StringComparison.OrdinalIgnoreCase);
@@ -151,8 +179,7 @@ public class TakeoverEndToEndTests
         Assert.Equal("url", offer.Mode);
 
         using var browser = Browser();
-        using (var page = await browser.GetAsync(offer.Url))
-            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        await OpenAsync(browser, offer.Url!);
         Assert.Equal(HttpStatusCode.NoContent, await CompleteAsync(browser, offer.Url!, "done"));
 
         Assert.Equal("done", Structured(await call.WaitAsync(Timeout)).GetProperty("status").GetString());
@@ -168,7 +195,7 @@ public class TakeoverEndToEndTests
         var call = client.CallToolAsync(ForagentTools.BrowserTaskName, Args()).AsTask();
         var offer = await human.Offer.Task.WaitAsync(Timeout);
         using var browser = Browser();
-        (await browser.GetAsync(offer.Url)).Dispose();
+        await OpenAsync(browser, offer.Url!);
         Assert.Equal(HttpStatusCode.NoContent, await CompleteAsync(browser, offer.Url!, "cancel"));
 
         var structured = Structured(await call.WaitAsync(Timeout));
@@ -209,13 +236,24 @@ public class TakeoverEndToEndTests
         var cookies = new CookieContainer();
         using var first = Browser(cookies);
         using var other = Browser();
-        using (var page = await first.GetAsync(url))
-            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
-        // The claimed browser can reload; any other browser can't open it.
-        using (var reload = await first.GetAsync(url))
-            Assert.Equal(HttpStatusCode.OK, reload.StatusCode);
+        // A link-preview or safe-link scanner fetches the page first. It runs
+        // no script, so it never claims, and the human still can.
+        using (var scanner = Browser())
+        using (var preview = await scanner.GetAsync(url))
+            Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        // Another site can't claim it for its visitor, nor can a plain form post.
+        using (var crossSiteClaim = await ClaimAsync(other, url, origin: "https://evil.example"))
+            Assert.Equal(HttpStatusCode.Forbidden, crossSiteClaim.StatusCode);
+        using (var formClaim = await ClaimAsync(other, url, contentType: "application/x-www-form-urlencoded"))
+            Assert.Equal(HttpStatusCode.UnsupportedMediaType, formClaim.StatusCode);
+
+        await OpenAsync(first, url);
+        // The claimed browser can reload and claim again; any other browser can't open it.
+        await OpenAsync(first, url);
         using (var second = await other.GetAsync(url))
             Assert.Equal(HttpStatusCode.Gone, second.StatusCode);
+        using (var secondClaim = await ClaimAsync(other, url))
+            Assert.Equal(HttpStatusCode.Gone, secondClaim.StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, await CompleteAsync(other, url, "done"));
 
         var token = new Uri(url).Segments[^1];
@@ -261,6 +299,63 @@ public class TakeoverEndToEndTests
         await WaitUntilAsync(() => server.Browser.AgentPage.LiveViews.Single().Disposed, "the live view to close");
         using var ended = await first.GetAsync(url);
         Assert.Equal(HttpStatusCode.NotFound, ended.StatusCode);
+    }
+
+    // ── Long takeovers on a plain call ───────────────────────────────────
+
+    [Fact]
+    public async Task PlainCall_ATakeoverLongerThanTheClientsHttpTimeout_StillFinishes()
+    {
+        await using var server = await StartAsync(settings: new() { ["ForagentHold:KeepAliveInterval"] = "00:00:00.500" });
+        var human = new Human();
+        // HttpClient's timeout covers a request until its response headers
+        // arrive; the human takes twice that.
+        var client = await server.ConnectAsync(elicit: human.Handler(), urlElicitation: true, httpTimeout: TimeSpan.FromSeconds(2));
+
+        var call = client.CallToolAsync(ForagentTools.BrowserTaskName, Args()).AsTask();
+        var offer = await human.Offer.Task.WaitAsync(Timeout);
+        using var browser = Browser();
+        await OpenAsync(browser, offer.Url!);
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(HttpStatusCode.NoContent, await CompleteAsync(browser, offer.Url!, "done"));
+
+        Assert.Equal("done", Structured(await call.WaitAsync(Timeout)).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task UrlOnlyClient_CanTakeOver_ButIsNotAskedAFormConfirmation()
+    {
+        var model = new ScriptedChatClient(
+            ScriptedChatClient.ToolCall("request_takeover", new { reason = Reason }),
+            ScriptedChatClient.ToolCall("confirm", new { @ref = "e5", action = "Publish post", summary = "Posts." }),
+            ScriptedChatClient.Text("stopping"));
+        await using var server = await StartAsync(model);
+        server.Browser.AgentPage.Descriptions["e5"] = FakeBrowserAgentPage.PostButton();
+        var seen = new List<string?>();
+        var human = new Human();
+        var handler = human.Handler();
+        var client = await server.ConnectAsync(
+            elicit: (request, ct) =>
+            {
+                lock (seen)
+                    seen.Add(request?.Mode);
+                return handler(request, ct);
+            },
+            urlOnly: true);
+
+        var call = client.CallToolAsync(ForagentTools.BrowserTaskName, Args()).AsTask();
+        var offer = await human.Offer.Task.WaitAsync(Timeout);
+        using var browser = Browser();
+        await OpenAsync(browser, offer.Url!);
+        Assert.Equal(HttpStatusCode.NoContent, await CompleteAsync(browser, offer.Url!, "done"));
+
+        var structured = Structured(await call.WaitAsync(Timeout));
+        // The confirmation that follows can't be asked as a form: rejected
+        // with guidance, never sent to a client that said it can't answer it.
+        Assert.Equal("rejected", structured.GetProperty("status").GetString());
+        Assert.Contains("supports elicitation", structured.GetProperty("summary").GetString());
+        Assert.Equal(["url"], seen);
+        Assert.Empty(server.Browser.AgentPage.Clicks);
     }
 
     // ── No way to take over ──────────────────────────────────────────────
@@ -310,7 +405,7 @@ public class TakeoverEndToEndTests
         var offer = await human.Offer.Task.WaitAsync(Timeout);
         var cookies = new CookieContainer();
         using var browser = Browser(cookies);
-        (await browser.GetAsync(offer.Url)).Dispose();
+        await OpenAsync(browser, offer.Url!);
         using var socket = new ClientWebSocket();
         socket.Options.Cookies = cookies;
         await socket.ConnectAsync(new Uri(offer.Url!.Replace("http://", "ws://") + "/ws"), CancellationToken.None);

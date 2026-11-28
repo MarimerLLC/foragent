@@ -95,7 +95,7 @@ public sealed class ProtectedFileStorageStateStore : IStorageStateStore
         ArgumentException.ThrowIfNullOrEmpty(credentialId);
         ArgumentNullException.ThrowIfNull(storageStateJson);
 
-        Directory.CreateDirectory(_directory);
+        OwnerOnly.CreateDirectory(_directory);
         var file = FileFor(tenantId, credentialId);
         var payload = _protector.Protect(JsonSerializer.Serialize(new Envelope
         {
@@ -109,7 +109,9 @@ public sealed class ProtectedFileStorageStateStore : IStorageStateStore
         var temp = file + "." + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant() + ".tmp";
         try
         {
-            await File.WriteAllTextAsync(temp, payload, cancellationToken);
+            await using (var stream = new FileStream(temp, OwnerOnly.NewFile()))
+            await using (var writer = new StreamWriter(stream))
+                await writer.WriteAsync(payload.AsMemory(), cancellationToken);
             File.Move(temp, file, overwrite: true);
         }
         catch
@@ -157,5 +159,44 @@ public sealed class ProtectedFileStorageStateStore : IStorageStateStore
         public string? CredentialId { get; set; }
         public DateTimeOffset SavedAt { get; set; }
         public string? State { get; set; }
+    }
+}
+
+/// <summary>
+/// Owner-only permissions on Unix (0700 directories, 0600 files) for saved
+/// sessions and their key ring, so another user in the container can't read
+/// them. A no-op on Windows, where the directory's ACL applies.
+/// </summary>
+internal static class OwnerOnly
+{
+    private const UnixFileMode DirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    private const UnixFileMode FileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+    public static void CreateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            return;
+        }
+        // Creating with the mode covers a new directory; an existing one we
+        // own is narrowed too. One owned by someone else (an older init
+        // container's, as root) can't be: leave it rather than fail startup.
+        Directory.CreateDirectory(path, DirectoryMode);
+        try
+        {
+            File.SetUnixFileMode(path, DirectoryMode);
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    public static FileStreamOptions NewFile()
+    {
+        var options = new FileStreamOptions { Mode = System.IO.FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = FileMode;
+        return options;
     }
 }

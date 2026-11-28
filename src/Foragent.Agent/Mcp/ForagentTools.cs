@@ -278,7 +278,8 @@ internal sealed class ForagentTools(
             return await run(services,
                 McpTaskInteraction.ForTask(progress, request.Server, canElicit, canElicitUrl, logger), cancellationToken);
 
-        if (!canElicit || !request.Server.IsMrtrSupported)
+        // Park the run only when the client can answer something.
+        if (!(canElicit || canElicitUrl) || !request.Server.IsMrtrSupported)
             return await run(services, new McpTaskInteraction(ProgressFor(request, progress)), cancellationToken);
 
         var argsHash = HeldRunToken.ArgumentHash(tool, request.Params?.Arguments);
@@ -290,8 +291,8 @@ internal sealed class ForagentTools(
             {
                 // The request's scope ends with the request; the run gets its own.
                 await using var scope = scopeFactory.CreateAsyncScope();
-                return await run(scope.ServiceProvider, McpTaskInteraction.ForHeldRun(h, canElicitUrl, logger), ct);
-            }, request.Server);
+                return await run(scope.ServiceProvider, McpTaskInteraction.ForHeldRun(h, canElicit, canElicitUrl, logger), ct);
+            }, request.Server, request.Params?.ProgressToken is not null);
         }
         else
         {
@@ -304,7 +305,7 @@ internal sealed class ForagentTools(
             }
             // One request at a time: a duplicate retry must not steal the
             // run's next question or cancel it on the owner's behalf.
-            if (found.TryAttach(ProgressFor(request, progress), request.Server) is not { } attached)
+            if (found.TryAttach(ProgressFor(request, progress), request.Server, request.Params.ProgressToken is not null) is not { } attached)
             {
                 logger.LogInformation("{Tool}: a second request for a run that already has one waiting; refused", tool);
                 return Error(HeldRunBusyError);

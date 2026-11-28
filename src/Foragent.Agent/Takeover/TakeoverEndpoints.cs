@@ -15,11 +15,13 @@ namespace Foragent.Agent.Takeover;
 /// <remarks>
 /// <para>
 /// The link's token is the capability, so the routes are anonymous. The first
-/// browser to open the page claims it: it gets an HttpOnly, SameSite=Strict
-/// cookie (Secure on https) scoped to the takeover's path, holding a 128-bit
-/// secret, and every other request (the socket, completion, a reload) must
-/// carry it. A second browser gets 410. An expired, tampered, unknown or
-/// ended token gets 404, with no detail.
+/// browser to *run the page* claims it: the page's script POSTs
+/// <c>/claim</c> and gets an HttpOnly, SameSite=Strict cookie (Secure on
+/// https) scoped to the takeover's path, holding a 128-bit secret. The socket
+/// and completion endpoints require it. A plain GET never claims, so a link
+/// preview or safe-link scanner that fetches the URL first doesn't lock the
+/// human out. Once claimed, any other browser gets 410. An expired,
+/// tampered, unknown or ended token gets 404, with no detail.
 /// </para>
 /// <para>
 /// Responses are never cached, never sent as a referrer (the token is in the
@@ -35,8 +37,8 @@ public static class TakeoverEndpoints
     private const int MaxTextLength = 4096;
 
     /// <summary>
-    /// Maps <c>/takeover/{token}</c>, <c>/takeover/{token}/ws</c> and
-    /// <c>/takeover/{token}/complete</c>. Needs <c>app.UseWebSockets()</c>
+    /// Maps <c>/takeover/{token}</c>, <c>/takeover/{token}/claim</c>,
+    /// <c>/takeover/{token}/ws</c> and <c>/takeover/{token}/complete</c>. Needs <c>app.UseWebSockets()</c>
     /// before it. Logs a warning when <c>Takeover:PublicBaseUrl</c> isn't set.
     /// </summary>
     public static IEndpointConventionBuilder MapForagentTakeover(this IEndpointRouteBuilder endpoints)
@@ -53,6 +55,7 @@ public static class TakeoverEndpoints
 
         var group = endpoints.MapGroup("/takeover").AllowAnonymous();
         group.MapGet("/{token}", PageAsync);
+        group.MapPost("/{token}/claim", ClaimAsync);
         group.MapGet("/{token}/ws", SocketAsync);
         group.MapPost("/{token}/complete", CompleteAsync);
         return group;
@@ -64,21 +67,10 @@ public static class TakeoverEndpoints
         if (registry.Resolve(token) is not { } entry)
             return NotFound();
 
-        var cookie = context.Request.Cookies[ClaimCookie];
-        if (!entry.IsClaimedBy(cookie))
-        {
-            if (entry.TryClaim() is not { } secret)
-                return Results.Text("This takeover link was already opened in another browser.", "text/plain", statusCode: 410);
-            context.Response.Cookies.Append(ClaimCookie, secret, new CookieOptions
-            {
-                HttpOnly = true,
-                SameSite = SameSiteMode.Strict,
-                Secure = entry.Secure || context.Request.IsHttps,
-                Path = entry.CookiePath,
-                MaxAge = entry.ExpiresAt - DateTimeOffset.UtcNow,
-                IsEssential = true,
-            });
-        }
+        // Serving the page claims nothing: a scanner that fetches the link
+        // runs no script, so it never POSTs /claim.
+        if (entry.IsClaimed && !entry.IsClaimedBy(context.Request.Cookies[ClaimCookie]))
+            return AlreadyClaimed();
 
         var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
         context.Response.Headers.ContentSecurityPolicy =
@@ -86,6 +78,39 @@ public static class TakeoverEndpoints
             + "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
         return Results.Content(TakeoverPage.Render(entry.Reason, entry.PageHost, nonce), "text/html; charset=utf-8");
     }
+
+    /// <summary>
+    /// The page's script claims the takeover for this browser. Same-origin and
+    /// JSON only, so another site can't claim it with a form post.
+    /// </summary>
+    private static IResult ClaimAsync(string token, HttpContext context, TakeoverRegistry registry)
+    {
+        SetCommonHeaders(context.Response);
+        if (registry.Resolve(token) is not { } entry)
+            return NotFound();
+        if (!IsSameOrigin(context, entry))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (context.Request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) != true)
+            return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+        if (entry.IsClaimedBy(context.Request.Cookies[ClaimCookie]))
+            return Results.NoContent();
+        if (entry.TryClaim() is not { } secret)
+            return AlreadyClaimed();
+
+        context.Response.Cookies.Append(ClaimCookie, secret, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = entry.Secure || context.Request.IsHttps,
+            Path = entry.CookiePath,
+            MaxAge = entry.ExpiresAt - registry.Now,
+            IsEssential = true,
+        });
+        return Results.NoContent();
+    }
+
+    private static IResult AlreadyClaimed() =>
+        Results.Text("This takeover link was already opened in another browser.", "text/plain", statusCode: 410);
 
     private static async Task<IResult> CompleteAsync(string token, HttpContext context, TakeoverRegistry registry)
     {
@@ -204,7 +229,18 @@ public static class TakeoverEndpoints
         {
             if (live is not null)
                 await live.DisposeAsync();
-            await TryCloseAsync(socket, entry.IsEnded ? "ended" : "closed");
+            // A frame may still be mid-send: a WebSocket allows one send at a
+            // time, and the close is a send. Wait for it briefly first.
+            var locked = await sendLock.WaitAsync(TimeSpan.FromSeconds(2));
+            try
+            {
+                await TryCloseAsync(socket, entry.IsEnded ? "ended" : "closed");
+            }
+            finally
+            {
+                if (locked)
+                    sendLock.Release();
+            }
         }
     }
 
@@ -306,8 +342,11 @@ public static class TakeoverEndpoints
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, reason, timeout.Token);
         }
-        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException
+                                       or InvalidOperationException)
         {
+            // Already closing, aborted, or a send still outstanding: the
+            // client sees the connection drop, which the page handles.
         }
     }
 

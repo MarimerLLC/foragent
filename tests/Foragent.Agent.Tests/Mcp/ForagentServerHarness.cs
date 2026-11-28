@@ -72,6 +72,23 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
     public static async Task<ForagentServerHarness> StartAsync(
         IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings = null, bool takeover = false)
     {
+        // A pre-picked port can be taken by someone else before Kestrel binds
+        // it; pick another and try again.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await StartOnceAsync(chatClient, settings, takeover);
+            }
+            catch (IOException) when (takeover && attempt < 5)
+            {
+            }
+        }
+    }
+
+    private static async Task<ForagentServerHarness> StartOnceAsync(
+        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings, bool takeover)
+    {
         var builder = WebApplication.CreateSlimBuilder();
         // Takeover links need the address before the server starts (the
         // options are read when the endpoints are mapped), so pick a free
@@ -114,7 +131,15 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         app.UseAuthorization();
         app.MapForagentMcp();
         app.MapForagentTakeover();
-        await app.StartAsync();
+        try
+        {
+            await app.StartAsync();
+        }
+        catch
+        {
+            await app.DisposeAsync();
+            throw;
+        }
 
         var address = app.Services.GetRequiredService<IServer>()
             .Features.Get<IServerAddressesFeature>()!.Addresses.First();
@@ -146,7 +171,9 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         Func<ElicitRequestParams?, CancellationToken, ValueTask<ElicitResult>>? elicit = null,
         RetryRewriter? rewriteRetry = null,
         bool urlElicitation = false,
-        RecordingHandler? recorder = null)
+        RecordingHandler? recorder = null,
+        TimeSpan? httpTimeout = null,
+        bool urlOnly = false)
     {
         var transport = new HttpClientTransportOptions
         {
@@ -158,8 +185,11 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         var options = new McpClientOptions();
         if (elicit is not null)
             options.Handlers = new McpClientHandlers { ElicitationHandler = elicit };
-        if (urlElicitation)
-            options.Capabilities = new ClientCapabilities { Elicitation = new ElicitationCapability { Form = new(), Url = new() } };
+        if (urlElicitation || urlOnly)
+            options.Capabilities = new ClientCapabilities
+            {
+                Elicitation = urlOnly ? new ElicitationCapability { Url = new() } : new ElicitationCapability { Form = new(), Url = new() },
+            };
 
         HttpMessageHandler handler = new HttpClientHandler();
         if (recorder is not null)
@@ -169,9 +199,13 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         }
         if (rewriteRetry is not null)
             handler = new RetryRewritingHandler(apiKey, rewriteRetry) { InnerHandler = handler };
-        var http = rewriteRetry is null && recorder is null
+        var http = rewriteRetry is null && recorder is null && httpTimeout is null
             ? new HttpClientTransport(transport)
-            : new HttpClientTransport(transport, new HttpClient(handler), null, ownsHttpClient: true);
+            : new HttpClientTransport(
+                transport,
+                new HttpClient(handler) { Timeout = httpTimeout ?? TimeSpan.FromSeconds(100) },
+                null,
+                ownsHttpClient: true);
         var client = await McpClient.CreateAsync(http, options);
         _clients.Add(client);
         return client;

@@ -1015,6 +1015,17 @@ MCP C# SDK (2.4), Playwright's CDP access, and RockBot as a caller.
   whatever server it has and swallows failures; the real completion signal
   is the tool call finishing. Worth raising upstream: where a stateless
   server should send a notification that belongs to a task.
+- **MCP SDK / spec: no keep-alive for a stateless request without a
+  progress token.** A plain MRTR call's retry stays open while the human
+  works in a takeover. A stateless server sends no response headers until
+  its first message, so HttpClient's default 100 s timeout (or a proxy's
+  idle timeout) cancels the request, and Foragent's parked run with it
+  (`PlainCall_ATakeoverLongerThanTheClientsHttpTimeout_StillFinishes`
+  failed before the fix). A request with a progress token can get
+  progress; one without has nothing left but `notifications/message`,
+  which 2026-07-28 deprecates (MCP9005). Foragent sends that, under a
+  pragma. Worth raising upstream: an SSE comment or priming event on
+  stateless POST streams, or a non-deprecated keep-alive notification.
 - **RockBot (caller): form-only today, by design.** RockBot's bridge
   (`McpElicitationCoordinator`) only sets an elicitation handler, so it
   advertises form mode, and it declines any non-form request. Against
@@ -1036,12 +1047,15 @@ MCP C# SDK (2.4), Playwright's CDP access, and RockBot as a caller.
 
 ### Design notes
 
-- **The link is the capability; the first browser claims it.** The token
-  is an ephemeral, time-limited Data Protection token (like
+- **The link is the capability; the first browser to run the page claims
+  it.** The token is an ephemeral, time-limited Data Protection token (like
   `HeldRunToken`). Because a token in a URL can leak (screenshots,
-  history), the first open sets an HttpOnly, `SameSite=Strict` cookie
-  scoped to the takeover's path. The socket and the completion endpoint
-  require it, and a second browser gets 410.
+  history), the page's script POSTs `/claim` and gets an HttpOnly,
+  `SameSite=Strict` cookie scoped to the takeover's path. The socket and
+  the completion endpoint require it, and a second browser gets 410. The
+  first version claimed on the GET itself; review pointed out that Slack
+  unfurls, Outlook Safe Links and chat-app previews fetch the link before
+  the human does, which would have locked them out.
 - **The screencast runs only while someone watches.** The live view opens
   when the WebSocket connects and closes when it drops or the takeover
   ends, so a takeover nobody has opened yet costs a held context but no

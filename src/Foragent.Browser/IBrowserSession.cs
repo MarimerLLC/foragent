@@ -182,6 +182,11 @@ public interface IBrowserAgentPage : IAsyncDisposable
 /// tag/position path from <c>body</c>), unlike the ref. Used to bind
 /// approvals and typed values to an element; <c>null</c> when unknown.
 /// </param>
+/// <param name="DocumentUrl">
+/// The URL of the document the element lives in: the page's for a
+/// main-frame element, the iframe's for one inside a frame (refs reach into
+/// frames). <c>null</c> when unknown.
+/// </param>
 public sealed record ElementDescription(
     string Tag,
     string? Role,
@@ -189,7 +194,8 @@ public sealed record ElementDescription(
     string? InputType,
     string? FormMethod,
     string? Autocomplete = null,
-    string? Path = null);
+    string? Path = null,
+    string? DocumentUrl = null);
 
 /// <summary>
 /// A deterministic rendering of an HTML form. Produced by

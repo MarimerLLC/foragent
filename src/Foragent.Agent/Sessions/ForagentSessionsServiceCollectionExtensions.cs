@@ -27,10 +27,13 @@ public static class ForagentSessionsServiceCollectionExtensions
         if (string.IsNullOrWhiteSpace(path))
             return services;
 
-        var keysPath = section["KeysPath"] is { Length: > 0 } k ? k : new StorageStateOptions().KeysPath;
+        var keysPath = Path.GetFullPath(section["KeysPath"] is { Length: > 0 } k ? k : new StorageStateOptions().KeysPath);
+        // Owner-only before the key ring writes its first key (Data
+        // Protection creates the files with the default umask).
+        OwnerOnly.CreateDirectory(keysPath);
         services.AddDataProtection()
             .SetApplicationName("Foragent")
-            .PersistKeysToFileSystem(new DirectoryInfo(Path.GetFullPath(keysPath)));
+            .PersistKeysToFileSystem(new DirectoryInfo(keysPath));
 
         services.RemoveAll<IStorageStateStore>();
         services.AddSingleton<IStorageStateStore, ProtectedFileStorageStateStore>();

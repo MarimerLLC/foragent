@@ -281,6 +281,17 @@ internal sealed class BrowserTaskTools
         var element = await TryDescribeAsync(@ref);
         if (element is null)
             return $"Could not inspect {@ref}, so nothing was typed. Call snapshot and use a current ref.";
+        // Refs reach into iframes, so the page's host isn't enough: the
+        // field's own document must be on an allowed host too. An unknown or
+        // non-http document (about:blank, srcdoc) is refused.
+        if (!Uri.TryCreate(element.DocumentUrl, UriKind.Absolute, out var documentUrl) || !CredentialAllowedOn(documentUrl))
+        {
+            _logger.LogWarning(
+                "browser_task step {Step}: refused fill_credential field={Field} ref={Ref}: the field's document is not on a host allowed for the credential",
+                _state.Steps, field, @ref);
+            return $"Refused: {@ref} is in a frame from '{(documentUrl?.Host is { Length: > 0 } h ? h : "an unknown page")}', "
+                + "where this credential may not be typed. If you still need to sign in, call request_takeover.";
+        }
         if (!ConsequentialClassifier.IsIdentifierField(field) && element.InputType != "password")
         {
             _logger.LogWarning("browser_task step {Step}: refused fill_credential field={Field} into a non-password input ref={Ref}",

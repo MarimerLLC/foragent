@@ -26,6 +26,9 @@ public sealed class TakeoverGate(
     ILogger<TakeoverGate> logger)
 {
     private readonly TimeSpan _holdTimeout = options.Value.HoldTimeout;
+    private readonly TimeSpan _keepAlive = options.Value.KeepAliveInterval > TimeSpan.Zero
+        ? options.Value.KeepAliveInterval
+        : TimeSpan.FromSeconds(15);
 
     public async Task<TakeoverDecision> RequestAsync(
         string tool,
@@ -72,8 +75,11 @@ public sealed class TakeoverGate(
                 new TakeoverRequest(tool, reason, pageUrl, takeover.Url, takeover.ElicitationId),
                 takeover, interaction, ct);
 
+            // Best effort, and never awaited: on a stateless server the
+            // notification may have nowhere to go, and the planner shouldn't
+            // wait on it.
             if (outcome == TakeoverOutcome.Completed)
-                await interaction.TakeoverCompletedAsync(takeover.ElicitationId, CancellationToken.None);
+                Observe(interaction.TakeoverCompletedAsync(takeover.ElicitationId, CancellationToken.None));
 
             Audit(tool, pageUrl, caller, outcome);
             keepRef = outcome == TakeoverOutcome.TimedOut;
@@ -95,6 +101,10 @@ public sealed class TakeoverGate(
 
         var offer = interaction.OfferTakeoverAsync(request, offerCts.Token);
         var completion = takeover.Completion.WaitAsync(linked.Token);
+        // The human may take minutes; keep the caller's open request (an MRTR
+        // retry waiting for the result) from idling out meanwhile.
+        using var keepAliveCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+        var keepAlive = KeepAliveAsync(interaction, keepAliveCts.Token);
         try
         {
             var first = await Task.WhenAny(offer, completion);
@@ -120,6 +130,33 @@ public sealed class TakeoverGate(
             Observe(offer);
             Observe(completion);
             return TakeoverOutcome.TimedOut;
+        }
+        finally
+        {
+            await keepAliveCts.CancelAsync();
+            await keepAlive;
+        }
+    }
+
+    private async Task KeepAliveAsync(ITaskInteraction interaction, CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(_keepAlive);
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    await interaction.KeepAliveAsync("Waiting for the human to finish in the browser", ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Best effort.
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 

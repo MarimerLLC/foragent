@@ -112,6 +112,8 @@ internal sealed class TakeoverRegistry : ITakeoverHost, IDisposable
                 : null;
     }
 
+    internal DateTimeOffset Now => _time.GetUtcNow();
+
     internal void Remove(TakeoverEntry entry) =>
         _entries.TryRemove(new KeyValuePair<string, TakeoverEntry>(entry.Id, entry));
 

@@ -63,9 +63,19 @@ public interface ITaskInteraction
     /// Tells the client that the takeover <paramref name="elicitationId"/>
     /// finished out of band, where the transport has a way to (MCP's
     /// <c>notifications/elicitation/complete</c>). Best effort; never throws.
+    /// The gate doesn't wait for it.
     /// </summary>
     Task TakeoverCompletedAsync(string elicitationId, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
+
+    /// <summary>
+    /// Sends something on the caller's open request while a human takes a
+    /// long time (a takeover), so an HTTP client or proxy timeout doesn't
+    /// end it. Called periodically by <see cref="TakeoverGate"/>. A no-op
+    /// where nothing is waiting on a request (task mode polls). Best effort;
+    /// never throws.
+    /// </summary>
+    Task KeepAliveAsync(string message, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 /// <summary>

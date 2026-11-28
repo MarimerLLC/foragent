@@ -26,16 +26,7 @@ public class TakeoverPageBrowserTests(TestPageServerFixture fixture)
     [Fact]
     public async Task TheHumanSeesThePage_ClicksThroughTheCanvas_AndPressesDone()
     {
-        var port = FreePort();
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
-        builder.Logging.ClearProviders();
-        builder.Services.AddOptions<TakeoverOptions>().Configure(o => o.PublicBaseUrl = $"http://127.0.0.1:{port}");
-        builder.Services.AddSingleton<TakeoverRegistry>();
-        await using var app = builder.Build();
-        app.UseWebSockets();
-        app.MapForagentTakeover();
-        await app.StartAsync();
+        await using var app = await StartTakeoverHostAsync();
 
         await using var agentSession = await fixture.Factory.CreateSessionAsync(_ => true);
         await using var agentPage = await agentSession.OpenAgentPageAsync();
@@ -92,6 +83,36 @@ public class TakeoverPageBrowserTests(TestPageServerFixture fixture)
             await Task.Delay(50);
         }
         return title;
+    }
+
+    /// <summary>
+    /// A host serving only the takeover endpoints. The public URL must be
+    /// known before start, so the port is picked up front, and picked again if
+    /// someone else took it first.
+    /// </summary>
+    private static async Task<WebApplication> StartTakeoverHostAsync()
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var port = FreePort();
+            var builder = WebApplication.CreateSlimBuilder();
+            builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+            builder.Logging.ClearProviders();
+            builder.Services.AddOptions<TakeoverOptions>().Configure(o => o.PublicBaseUrl = $"http://127.0.0.1:{port}");
+            builder.Services.AddSingleton<TakeoverRegistry>();
+            var app = builder.Build();
+            app.UseWebSockets();
+            app.MapForagentTakeover();
+            try
+            {
+                await app.StartAsync();
+                return app;
+            }
+            catch (IOException) when (attempt < 5)
+            {
+                await app.DisposeAsync();
+            }
+        }
     }
 
     private static int FreePort()

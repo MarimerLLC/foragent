@@ -75,9 +75,13 @@ internal sealed class FakeBrowserAgentPage : IBrowserAgentPage
     {
         if (UndescribableRefs.Contains(elementRef))
             throw new TimeoutException($"Fake: {elementRef} is detached.");
-        return Task.FromResult(Descriptions.TryGetValue(elementRef, out var d)
+        // Elements are in the main frame unless a test says otherwise.
+        var description = Descriptions.TryGetValue(elementRef, out var d)
             ? d
-            : new ElementDescription("button", "button", $"button {elementRef}", "button", null));
+            : new ElementDescription("button", "button", $"button {elementRef}", "button", null);
+        return Task.FromResult(description.DocumentUrl is null
+            ? description with { DocumentUrl = CurrentUrl.ToString() }
+            : description);
     }
 
     /// <summary>Every live view opened on this page, in order.</summary>

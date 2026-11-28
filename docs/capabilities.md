@@ -100,13 +100,22 @@ this**).
 - **Accept means "I'll open it."** The takeover ends when the human
   presses a button in the page, and Foragent then continues. Decline ends
   the task `rejected`; so does "I can't do this".
-- **The link is a capability.** The first browser to open it claims it
-  (an HttpOnly, `SameSite=Strict` cookie, `Secure` on https); a second
-  browser gets 410. It expires with the hold, and dies when the takeover
+- **The link is a capability.** The first browser to run the page claims
+  it (its script POSTs `/claim` and gets an HttpOnly, `SameSite=Strict`
+  cookie, `Secure` on https); a second browser gets 410. A link-preview or
+  safe-link scanner that only fetches the URL claims nothing. It expires with the hold, and dies when the takeover
   ends. Don't log it or show it to a model.
 - **Same bounds as a confirmation.** It holds a context slot, the time
   doesn't count against `maxSeconds`, and a timeout or a full pod
   returns `suspended` with a `sessionRef`.
+- **Long takeovers on a plain call.** The retry that carried "accept"
+  stays open until the human is done. Foragent sends a keep-alive on it
+  every `ForagentHold:KeepAliveInterval` (15 s): progress if the request
+  has a progress token, else an info `notifications/message`, so an HTTP
+  client or proxy timeout doesn't cancel it.
+- **Form and URL mode are separate.** A client that advertises only
+  `elicitation.url` can take over but isn't asked form-mode confirmations;
+  those end `rejected` with guidance.
 - **Unset `Takeover:PublicBaseUrl`** means no takeover: such a task ends
   `rejected` with a configuration hint, and Foragent logs a warning at
   startup. The URL must be reachable from the human's browser, with
@@ -127,7 +136,8 @@ A `credentialId` does two things in `browser_task` (spec §6.5–6.6):
   progress or logs. It is refused on a host outside the credential's
   `Credentials:{id}:Hosts` (comma-separated or an array), or, when that
   is unset, outside the task's `allowedHosts`, which then must not be
-  `*`. A password (any field other than an identifier such as
+  `*`. The same check applies to the field's own document, so a field in
+  an iframe from another host is refused. A password (any field other than an identifier such as
   `identifier`, `username` or `email`) goes only into a `type=password`
   input. A "Log in" / "Sign in" click right after it needs no
   confirmation.

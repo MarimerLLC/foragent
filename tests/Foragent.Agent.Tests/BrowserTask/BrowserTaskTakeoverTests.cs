@@ -221,6 +221,42 @@ public class BrowserTaskTakeoverTests
         Assert.Contains(ToolResults(scripted), r => r.Contains(refusal));
     }
 
+    [Theory]
+    [InlineData("https://widgets.example/frame")]
+    [InlineData("about:srcdoc")]
+    public async Task FillCredential_RefusesAFieldInAFrameFromAnotherHost(string frameUrl)
+    {
+        // The page is on an allowed host, but the password field is in a
+        // frame from one the credential isn't allowed on.
+        var (cap, page, _, scripted) = Build(
+            new BrowserTaskDeps(Credentials: new TestCredentialBroker(Credential("social.example"))),
+            Call("fill_credential", new { @ref = "f1e2", field = "password" }),
+            Call("done", new { summary = "gave up" }),
+            ScriptedChatClient.Text("stop"));
+        page.Descriptions["f1e2"] = FakeBrowserAgentPage.TextBox("Password", type: "password", path: "#pw") with
+        {
+            DocumentUrl = frameUrl,
+        };
+
+        await RunAsync(cap, new ScriptedTaskInteraction(), allowedHosts: ["social.example", "widgets.example"]);
+
+        Assert.DoesNotContain(page.Actions, a => a.StartsWith("type:"));
+        Assert.Contains(ToolResults(scripted), r => r.Contains("in a frame from"));
+    }
+
+    [Fact]
+    public void SystemPrompt_DescribesFillCredential_OnlyWithACredential()
+    {
+        var without = BrowserTaskCapability.BuildSystemPrompt(hasCredential: false);
+        var with = BrowserTaskCapability.BuildSystemPrompt(hasCredential: true);
+
+        Assert.DoesNotContain("fill_credential", without);
+        Assert.Contains("request_takeover so the human signs in", without);
+        Assert.Contains("fill_credential(ref, field)", with);
+        Assert.DoesNotContain("{{", with + without);
+        Assert.DoesNotContain("\n\n\n", without.Replace("\r\n", "\n"));
+    }
+
     [Fact]
     public async Task FillCredential_HonoursTheCredentialsOwnHosts_EvenUnderAWildcardAllowlist()
     {

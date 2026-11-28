@@ -581,11 +581,15 @@ slot, saves `storageState`, and registers the takeover.
   restart voids every link along with the takeovers they point to. The
   link goes only into the elicitation's `url`, never into its message, a
   tool result, progress or a log.
-- **The claim.** The first browser to open the page claims it: it gets an
-  HttpOnly, `SameSite=Strict` cookie (`Secure` on https), scoped to the
-  takeover's path, that holds a 128-bit secret. The WebSocket and the
-  completion endpoint require it, so a second browser gets 410, and a
-  tampered, expired, unknown or ended token gets 404 with no detail.
+- **The claim.** The first browser to *run the page* claims it: the
+  page's script POSTs `/claim` (same-origin, JSON) and gets an HttpOnly,
+  `SameSite=Strict` cookie (`Secure` on https), scoped to the takeover's
+  path, that holds a 128-bit secret. Serving the page claims nothing, so a
+  link-preview or safe-link scanner that fetches the URL first doesn't
+  lock the human out. The WebSocket and the completion endpoint require
+  the cookie and a same-origin `Origin`. Once claimed, a second browser
+  gets 410, and a tampered, expired, unknown or ended token gets 404 with
+  no detail.
   Responses carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`
   (the token is in the URL), `X-Frame-Options: DENY` and a nonce-based
   CSP.
@@ -604,9 +608,17 @@ slot, saves `storageState`, and registers the takeover.
   in the page ends it. The two race: a task-mode human may open the link
   before their client reports the answer, so whichever comes first
   decides. After "Done" Foragent sends `notifications/elicitation/complete`
-  on a best-effort basis (on a stateless server it only reaches a client
-  whose request stream is still open); the real signal is the tool call
-  continuing.
+  on a best-effort basis, without waiting for it (on a stateless server it
+  only reaches a client whose request stream is still open); the real
+  signal is the tool call continuing.
+- **Keep-alive.** On a plain MRTR call, the retry that brought the
+  human's "accept" stays open until the takeover ends. Until a stateless
+  server sends something on a request it sends no response headers, so an
+  HTTP client's timeout (100 s by default) or a proxy's idle timeout would
+  cancel it and the run with it. While the human works, Foragent sends a
+  keep-alive on that request every `ForagentHold:KeepAliveInterval`
+  (default 15 s): a progress notification when the request has a progress
+  token, otherwise an info `notifications/message`.
 - **Outcomes.** "Done" clears the planner's typed values and approvals,
   saves the session under the `credentialId` if there is one, and tells
   the planner to re-snapshot. A declined offer or "I can't do this" ends
@@ -813,6 +825,9 @@ ref and field name are logged). It refuses when:
 - the page's host isn't in the credential's own `Hosts`
   (`Credentials:{id}:Hosts`, comma-separated or an array), or, when it has
   none, isn't in the task's allowlist, which must then not be `*`;
+- the same holds for the field's own document: refs reach into iframes,
+  so a field in a frame from another host (or an `about:` frame) is
+  refused even on an allowed page;
 - a non-identifier field (anything but `identifier`, `username`, `email`,
   `login`, `handle` and the like; so `password`, a PIN or a token) would
   go into an input whose type isn't `password`;
@@ -1053,7 +1068,7 @@ hard design questions until usage forces them.
     `request_takeover` tool opens a live view of the task's own browser
     (CDP screencast plus input forwarding) at `/takeover/{token}`, offered
     through a URL-mode elicitation and claimed by the first browser that
-    opens it (§5.7). Saved sessions per tenant and `credentialId` in a
+    runs the page (§5.7). Saved sessions per tenant and `credentialId` in a
     writable `IStorageStateStore` (in memory, or Data Protection-encrypted
     files), loaded by all three tools and refreshed after a takeover or a
     `done` run (§6.5). A `fill_credential(ref, field)` tool for auto-login,
@@ -1208,5 +1223,5 @@ need to be revisited.
 | 21 | Serve Foragent over MCP (streamable HTTP + Tasks extension), and drop A2A | Every reason for A2A (#3) now has an MCP equivalent (§3.3). RockBot's MCP bridge is far more capable than its A2A path, and any MCP client can call Foragent. Tools stay task-level (#2, §3.2) — this is a transport change, not a move to a Playwright MCP server. |
 | 22 | Tool annotations drive the caller's gate: `browser_task` and `execute_form_batch` never claim `readOnlyHint: true` | RockBot's bridge routes any tool without `readOnlyHint: true` through its consequential-action gate. Claiming read-only on a tool that can post or submit would skip it. |
 | 23 | Foragent confirms consequential steps itself, with a per-call `confirm` policy (`always` default; `never` only for callers explicitly allowed). Step 11: the planner calls a `confirm` tool before a consequential click, and `click` refuses one the classifier flags without a fresh approval. | The caller's gate approves the intent of the `browser_task` call; the irreversible click happens later inside Foragent's loop. Only Foragent sees the concrete payload at that moment. The planner rule is the control; the click-side check is a backstop. §7.3 stays absolute. |
-| 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser. **Step 12:** the link is claimed by the first browser that opens it (an HttpOnly, SameSite=Strict cookie); a client without URL-mode elicitation gets `rejected`, never a form-mode fallback carrying the link. | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. A form answer may come from a model, so a link in a form would land in its context. |
+| 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser. **Step 12:** the link is claimed by the first browser that runs the page (its script POSTs a claim and gets an HttpOnly, SameSite=Strict cookie; a plain GET, such as a link preview, claims nothing); a client without URL-mode elicitation gets `rejected`, never a form-mode fallback carrying the link. | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. A form answer may come from a model, so a link in a form would land in its context. |
 | 25 | Bounded hold for in-task human waits: `HoldTimeout` (default 10 min), `MaxHeldContexts` per pod, `storageState` exported before waiting, resumable failure on timeout. Step 11: the resumable failure is status `suspended` with a tenant-scoped `sessionRef`, passed back as an argument. | Takeover and confirmation need a live context while a human responds. Bounding the wait keeps Chromium memory and isolation (§3.5–3.6) under control; saved state makes a timeout recoverable instead of lost. |

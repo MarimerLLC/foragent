@@ -51,7 +51,8 @@ internal sealed class McpTaskInteraction(
     ProgressSender send,
     Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>>? confirm = null,
     Func<TakeoverRequest, CancellationToken, Task<TakeoverOffer>>? takeover = null,
-    Func<string, Task>? takeoverCompleted = null) : ITaskInteraction
+    Func<string, Task>? takeoverCompleted = null,
+    Func<string, CancellationToken, Task>? keepAlive = null) : ITaskInteraction
 {
     private readonly Lock _gate = new();
     private float _last;
@@ -97,17 +98,25 @@ internal sealed class McpTaskInteraction(
     /// A plain MRTR call: progress goes to the attached request; confirmation
     /// and takeover are questions to its next one.
     /// </summary>
-    public static McpTaskInteraction ForHeldRun(HeldRun run, bool clientCanElicitUrl, ILogger logger) =>
+    public static McpTaskInteraction ForHeldRun(HeldRun run, bool clientCanElicit, bool clientCanElicitUrl, ILogger logger) =>
         new(run.SendProgressAsync,
-            async (request, ct) => ConfirmationElicitation.Parse(
-                await run.RequestInputAsync(ConfirmationElicitation.DecisionKey, ConfirmationElicitation.Build(request), ct)),
+            clientCanElicit
+                ? async (request, ct) => ConfirmationElicitation.Parse(
+                    await run.RequestInputAsync(ConfirmationElicitation.DecisionKey, ConfirmationElicitation.Build(request), ct))
+                : null,
             clientCanElicitUrl
                 ? async (request, ct) => TakeoverElicitation.Parse(
                     await run.RequestInputAsync(TakeoverElicitation.InputKey, TakeoverElicitation.Build(request), ct))
                 : null,
             clientCanElicitUrl
                 ? id => run.AttachedServer is { } server ? NotifyCompletedAsync(server, id, logger) : Task.CompletedTask
-                : null);
+                : null,
+            null)
+        {
+            _heldRun = run
+        };
+
+    private HeldRun? _heldRun;
 
     public async Task ReportProgressAsync(
         string message,
@@ -150,6 +159,58 @@ internal sealed class McpTaskInteraction(
 
     public Task TakeoverCompletedAsync(string elicitationId, CancellationToken cancellationToken = default) =>
         takeoverCompleted is null ? Task.CompletedTask : takeoverCompleted(elicitationId);
+
+    /// <summary>
+    /// For a parked MRTR run: sends something on the attached request so it
+    /// doesn't idle out while the human works. Until a stateless server sends
+    /// a message on a request, it sends no response headers either, so an
+    /// HTTP client's timeout (100 s by default) or a proxy's idle timeout
+    /// would cancel the request, and with it the run. A request with a
+    /// progress token gets a progress notification. One without has nothing
+    /// else to carry it but a <c>notifications/message</c> (deprecated in
+    /// 2026-07-28, but clients still accept it); recorded in
+    /// framework-feedback. The message carries no task data. Task mode needs
+    /// none of this: the client polls.
+    /// </summary>
+    public async Task KeepAliveAsync(string message, CancellationToken cancellationToken = default)
+    {
+        if (keepAlive is not null)
+        {
+            await keepAlive(message, cancellationToken);
+            return;
+        }
+        if (_heldRun is not { } run || run.AttachedServer is not { } server)
+            return;
+        if (run.AttachedHasProgressToken)
+        {
+            await ReportProgressAsync(message, cancellationToken: cancellationToken);
+            return;
+        }
+        await SendLogKeepAliveAsync(server, message, cancellationToken);
+    }
+
+    private static async Task SendLogKeepAliveAsync(McpServer server, string message, CancellationToken ct)
+    {
+        try
+        {
+#pragma warning disable MCP9005 // logging is deprecated in 2026-07-28, but it's the only notification a request without a progress token can carry
+            await server.SendNotificationAsync(
+                NotificationMethods.LoggingMessageNotification,
+                new LoggingMessageNotificationParams
+                {
+                    Level = LoggingLevel.Info,
+                    Logger = "foragent",
+                    Data = System.Text.Json.JsonSerializer.SerializeToElement(message),
+                },
+                McpJsonUtilities.DefaultOptions,
+                ct);
+#pragma warning restore MCP9005
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // The request ended meanwhile; the next attached one gets the next.
+        }
+    }
 
     private static Func<TakeoverRequest, CancellationToken, Task<TakeoverOffer>> OfferThrough(McpServer server, ILogger logger) =>
         async (request, ct) =>

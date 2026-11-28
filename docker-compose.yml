@@ -53,7 +53,10 @@ services:
     # rockbot-init pattern. Subsequent boots skip the mkdir+chown if already set.
     image: busybox:latest
     user: root
-    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log /data/foragent/sessions /data/foragent/keys && chmod -R 777 /data/foragent"]
+    # Saved sessions and their key ring are not created here: Foragent makes
+    # them owner-only (0700) itself, and this init must never widen them, so
+    # the chmod is not recursive over /data/foragent.
+    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log && chmod 777 /data/foragent && chmod -R 777 /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log"]
     volumes:
       - foragent-data:/data/foragent
 
