@@ -179,6 +179,9 @@ public class ConfirmationEndToEndTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
         await model.Cancelled.Task.WaitAsync(Timeout);
+        // The run is cancelled first and removed right after, on the server's side.
+        for (var i = 0; i < 200 && Registry(server).Count > 0; i++)
+            await Task.Delay(25);
         Assert.Equal(0, Registry(server).Count);
     }
 
