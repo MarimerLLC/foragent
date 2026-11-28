@@ -26,6 +26,14 @@ public interface IBrowserSession : IAsyncDisposable
     /// <c>browser_task</c> generalist (spec §5.2).
     /// </summary>
     Task<IBrowserAgentPage> OpenAgentPageAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Exports the context's cookies and local storage as Playwright
+    /// <c>storageState</c> JSON, so a later session can resume where this one
+    /// stopped (spec §3.5). The result is credential-class: never log it and
+    /// never return it to a caller.
+    /// </summary>
+    Task<string> ExportStorageStateAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -141,7 +149,38 @@ public interface IBrowserAgentPage : IAsyncDisposable
         string elementRef,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Describes the element identified by <paramref name="elementRef"/>: tag,
+    /// role, accessible name, input type and the enclosing form's method. Used
+    /// to classify a click as consequential and to label typed fields in a
+    /// confirmation. Reads the DOM only; never acts.
+    /// </summary>
+    Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// What <see cref="IBrowserAgentPage.DescribeRefAsync"/> found for one element.
+/// </summary>
+/// <param name="Tag">Lower-case tag name (<c>button</c>, <c>input</c>, <c>a</c>…).</param>
+/// <param name="Role">Explicit <c>role</c> attribute, or the implicit role for common controls; <c>null</c> when neither applies.</param>
+/// <param name="Name">Accessible name (aria-label, label, text, value, title or placeholder), whitespace-collapsed; empty when none.</param>
+/// <param name="InputType">The control's <c>type</c> for <c>input</c> and <c>button</c> elements (a button defaults to <c>submit</c>); otherwise <c>null</c>.</param>
+/// <param name="FormMethod">Lower-case method the control submits with: its own <c>formmethod</c> when set, else the enclosing form's <c>method</c> (<c>get</c> when unspecified); <c>null</c> outside a form.</param>
+/// <param name="Autocomplete">The <c>autocomplete</c> attribute, e.g. <c>one-time-code</c>; <c>null</c> when absent.</param>
+/// <param name="Path">
+/// A DOM identity for the element that survives re-snapshots (<c>#id</c>, or a
+/// tag/position path from <c>body</c>), unlike the ref. Used to bind
+/// approvals and typed values to an element; <c>null</c> when unknown.
+/// </param>
+public sealed record ElementDescription(
+    string Tag,
+    string? Role,
+    string Name,
+    string? InputType,
+    string? FormMethod,
+    string? Autocomplete = null,
+    string? Path = null);
 
 /// <summary>
 /// A deterministic rendering of an HTML form. Produced by
@@ -211,5 +250,16 @@ public interface IBrowserSessionFactory
     /// </summary>
     Task<IBrowserSession> CreateSessionAsync(
         Func<Uri, bool> allowedHost,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// As <see cref="CreateSessionAsync(Func{Uri, bool}, CancellationToken)"/>,
+    /// with the context seeded from <paramref name="storageState"/> (JSON from
+    /// <see cref="IBrowserSession.ExportStorageStateAsync"/>) when it is not
+    /// <c>null</c>. Used to resume a task after a confirmation timed out.
+    /// </summary>
+    Task<IBrowserSession> CreateSessionAsync(
+        Func<Uri, bool> allowedHost,
+        string? storageState,
         CancellationToken cancellationToken = default);
 }

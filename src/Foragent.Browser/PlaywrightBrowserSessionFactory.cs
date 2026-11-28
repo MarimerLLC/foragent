@@ -10,12 +10,22 @@ internal sealed class PlaywrightBrowserSessionFactory(
         CancellationToken cancellationToken = default) =>
         CreateSessionAsync(static _ => true, cancellationToken);
 
+    public Task<IBrowserSession> CreateSessionAsync(
+        Func<Uri, bool> allowedHost,
+        CancellationToken cancellationToken = default) =>
+        CreateSessionAsync(allowedHost, storageState: null, cancellationToken);
+
     public async Task<IBrowserSession> CreateSessionAsync(
         Func<Uri, bool> allowedHost,
+        string? storageState,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(allowedHost);
-        var context = await host.Browser.NewContextAsync();
+        cancellationToken.ThrowIfCancellationRequested();
+        // A resumed session starts from the cookies and local storage the
+        // held one exported (spec §3.5). Credential-class: never logged.
+        var context = await host.Browser.NewContextAsync(
+            storageState is null ? null : new BrowserNewContextOptions { StorageState = storageState });
 
         // Install a context-wide route handler that aborts off-list navigations
         // and subframe loads before Playwright sees them (spec §7.1). This
@@ -78,6 +88,12 @@ internal sealed class PlaywrightBrowserSession(
         cancellationToken.ThrowIfCancellationRequested();
         var page = await context.NewPageAsync();
         return new PlaywrightBrowserAgentPage(page, allowedHost);
+    }
+
+    public Task<string> ExportStorageStateAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return context.StorageStateAsync();
     }
 
     public ValueTask DisposeAsync() => new(context.CloseAsync());
@@ -370,6 +386,71 @@ internal sealed class PlaywrightBrowserAgentPage(
             Timeout = timeout is null ? null : (float)timeout.Value.TotalMilliseconds
         });
     }
+
+    public async Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        // Short timeout: a ref that no longer resolves should fail fast, not
+        // wait out Playwright's 30-second default before the click.
+        var raw = await page.Locator($"aria-ref={elementRef}").EvaluateAsync<JsonElement>(
+            DescribeScript, null, new LocatorEvaluateOptions { Timeout = 5000 });
+        static string? Str(JsonElement e, string name) =>
+            e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        return new ElementDescription(
+            Tag: Str(raw, "tag") ?? "",
+            Role: Str(raw, "role"),
+            Name: Str(raw, "name") ?? "",
+            InputType: Str(raw, "type"),
+            FormMethod: Str(raw, "formMethod"),
+            Autocomplete: Str(raw, "autocomplete"),
+            Path: Str(raw, "path"));
+    }
+
+    // One pass in the page: accessible name in the usual precedence, the
+    // control type (a <button> defaults to submit), the method it submits
+    // with (its own formmethod wins over the form's) and a DOM path that,
+    // unlike the ref, stays the same across snapshots.
+    private const string DescribeScript = """
+        (el) => {
+          const clean = (s) => (s || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+          const tag = el.tagName.toLowerCase();
+          let name = clean(el.getAttribute('aria-label'));
+          if (!name) {
+            const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+            name = clean(ids.map(id => document.getElementById(id)?.innerText || '').join(' '));
+          }
+          if (!name && el.labels && el.labels.length) name = clean(Array.from(el.labels).map(l => l.innerText).join(' '));
+          if (!name && tag === 'input' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase())) name = clean(el.value);
+          if (!name && tag !== 'input' && tag !== 'textarea' && tag !== 'select') name = clean(el.innerText);
+          if (!name) name = clean(el.getAttribute('title'));
+          if (!name) name = clean(el.getAttribute('placeholder'));
+          const type = (tag === 'input' || tag === 'button') ? (el.type || '').toLowerCase() || null : null;
+          let role = el.getAttribute('role');
+          if (!role) {
+            if (tag === 'button' || (tag === 'input' && ['submit', 'button', 'reset', 'image'].includes(type))) role = 'button';
+            else if (tag === 'a' && el.hasAttribute('href')) role = 'link';
+            else if (tag === 'textarea' || (tag === 'input' && ['text', 'email', 'password', 'search', 'tel', 'url', ''].includes(type || ''))) role = 'textbox';
+            else if (tag === 'input' && type === 'checkbox') role = 'checkbox';
+            else role = null;
+          }
+          const form = el.form || el.closest('form');
+          const own = el.getAttribute('formmethod');
+          const formMethod = form ? (own || form.getAttribute('method') || 'get').toLowerCase() : null;
+          let path;
+          if (el.id) {
+            path = '#' + el.id;
+          } else {
+            const parts = [];
+            for (let n = el; n && n.nodeType === 1 && n !== document.body; n = n.parentElement) {
+              let i = 1;
+              for (let s = n.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === n.tagName) i++;
+              parts.unshift(n.tagName.toLowerCase() + ':' + i);
+            }
+            path = parts.join('/');
+          }
+          return { tag, role, name, type, formMethod, autocomplete: el.getAttribute('autocomplete'), path };
+        }
+        """;
 
     public ValueTask DisposeAsync() => new(page.CloseAsync());
 }

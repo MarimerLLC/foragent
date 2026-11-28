@@ -1,7 +1,8 @@
 // Minimal MCP client for Foragent: connects, lists the tools with their
 // annotations, reads the credential-id catalog, and runs one browser_task as
 // an MCP task (falling back to a plain call when the server doesn't run it as
-// a task).
+// a task). Confirmation questions are answered on the console (y/n), so an
+// intent that posts or submits something can be approved.
 //
 //   dotnet run --project samples/Foragent.Sample.Console -- [endpoint] [intent] [allowedHost] [url]
 //
@@ -28,12 +29,38 @@ if (string.IsNullOrWhiteSpace(apiKey))
     return 1;
 }
 
+// Foragent asks a human to confirm before anything consequential (posting,
+// sending, submitting). This handler answers its confirmation form on the
+// console: it prints what Foragent is about to do and reads y/n. Without an
+// elicitation handler, a consequential step comes back 'rejected'.
+var options = new McpClientOptions
+{
+    Handlers = new McpClientHandlers
+    {
+        ElicitationHandler = (request, ct) =>
+        {
+            Console.WriteLine();
+            Console.WriteLine(request?.Message);
+            Console.Write("Approve? [y/N] ");
+            var approve = Console.ReadLine()?.Trim().StartsWith("y", StringComparison.OrdinalIgnoreCase) == true;
+            return ValueTask.FromResult(new ElicitResult
+            {
+                Action = "accept",
+                Content = new Dictionary<string, JsonElement>
+                {
+                    ["decision"] = JsonSerializer.SerializeToElement(approve ? "approve" : "reject"),
+                },
+            });
+        },
+    },
+};
+
 await using var client = await McpClient.CreateAsync(new HttpClientTransport(new HttpClientTransportOptions
 {
     Endpoint = endpoint,
     TransportMode = HttpTransportMode.StreamableHttp,
     AdditionalHeaders = new Dictionary<string, string> { ["X-Api-Key"] = apiKey },
-}));
+}), options);
 
 Console.WriteLine($"Connected to {client.ServerInfo?.Name} {client.ServerInfo?.Version}");
 Console.WriteLine();

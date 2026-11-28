@@ -11,8 +11,9 @@ Foragent.
 - Endpoint: `POST /mcp` (MCP streamable HTTP, stateless).
 - Auth: an API key, sent as `X-Api-Key: <key>` or
   `Authorization: Bearer <key>`. Keys are configured as
-  `ApiKeys:{key}:CallerId` (optional `ApiKeys:{key}:TenantId`). The
-  caller identity comes from the key, never from tool arguments (§7.5).
+  `ApiKeys:{key}:CallerId` (optional `ApiKeys:{key}:TenantId`, and
+  `ApiKeys:{key}:AllowConfirmNever`, below). The caller identity comes
+  from the key, never from tool arguments (§7.5).
 - Every tool runs as an **MCP task** when the client opts in (Tasks
   extension, execution mode `optional`), and as a plain call otherwise.
   A task belongs to the tenant whose key created it: `tasks/get`,
@@ -37,6 +38,47 @@ without `readOnlyHint: true` through its consequential-action gate, so
 the two tools that can change the world never claim to be read-only
 (spec Appendix A #22).
 
+## Confirmation
+
+The caller's gate approves the *call*. The irreversible step — the click
+that posts, sends, submits or deletes, or a batch's first submission —
+happens later inside Foragent, so Foragent asks the human itself first
+(spec §5.7 item 3), showing the concrete payload: the action, a summary,
+the page, and the values that will be sent (passwords and one-time codes
+masked). The question is a form-mode elicitation with one required
+choice, `decision`: `approve` or `reject`. Only an accepted `approve`
+proceeds; reject, decline or cancel stops without acting.
+
+How the question reaches the human depends on how the tool is called:
+
+| Call | Confirmation |
+|------|--------------|
+| As an MCP task (`CallToolWithPollingAsync`, RockBot's bridge) | Through the task store: the task goes `input_required` and the client answers with a task update. |
+| Plain call from a client that supports MRTR and elicitation | An `input_required` result with a sealed `requestState`; the client's retry carries the answer and the same run carries on. The run stays parked in Foragent between the two requests. |
+| Anything else | No way to ask, so the step isn't done: status `rejected`, with a summary saying to call it as a task or from an elicitation-capable client. |
+
+`confirm` argument (both consequential tools): `always` (default) or
+`never`. `never` is honoured only for keys with
+`ApiKeys:{key}:AllowConfirmNever = true`, for trusted callers that
+confirm on their own side; for any other key it is logged and treated as
+`always`. The prohibited list (§7.3: account creation, purchases,
+payments, transfers) is refused regardless, approved or not.
+
+**Bounded hold and resume.** While the human answers, the browser context
+stays open, at most `ForagentHold:HoldTimeout` (default 10 minutes) and
+for at most `ForagentHold:MaxHeldContexts` (default 4) contexts per pod.
+Its cookies and storage are saved first. If nobody answers in time, or
+the pod is already full, the result is status `suspended` with a
+`sessionRef`: call the tool again with the same arguments plus
+`sessionRef` to start again from the saved browser state (not the open
+page). A `sessionRef` works once, lives for
+`ForagentHold:SessionStateLifetime` (default 1 hour), and only for the
+tenant that got it; Foragent keeps at most `MaxSessionStatesPerTenant`
+(8) per tenant and `MaxSessionStates` (64) per pod, dropping the oldest.
+An unknown, used, expired or other-tenant ref is the error "sessionRef
+is unknown or expired; start the task again". The saved state itself is never
+returned.
+
 ### `browser_task`
 
 Arguments:
@@ -48,22 +90,27 @@ Arguments:
 | `url` | no | Absolute http(s) start URL; must be inside `allowedHosts`. |
 | `credentialId` | no | A credential **id** from `foragent://credentials`, never a value. Resolved inside Foragent; not yet consumed by the planner (step 12 uses it for session reuse). |
 | `maxSteps` | no | Default 60, ceiling 150. Enforced tool-side; once exhausted, planner tools return "call done or fail". |
-| `maxSeconds` | no | Default 120, ceiling 600. Wall-clock, enforced with a linked cancellation token. |
+| `maxSeconds` | no | Default 120, ceiling 600. Wall-clock, enforced with a linked cancellation token. Time spent waiting for a confirmation doesn't count. |
+| `confirm` | no | `always` (default) or `never` (honoured only for keys that allow it). See [Confirmation](#confirmation). |
+| `sessionRef` | no | From a `suspended` result: resume from its saved browser state. |
 
 Result:
 
 ```json
 {
-  "status": "done | failed | incomplete",
+  "status": "done | failed | incomplete | rejected | suspended",
   "summary": "one-sentence human-readable result",
   "result": "optional value the intent asked for (e.g. JSON text)",
   "steps": 7,
-  "navigations": ["https://host/path", "..."]
+  "navigations": ["https://host/path", "..."],
+  "sessionRef": null
 }
 ```
 
 `incomplete` means the budget ran out before the planner called `done`
-or `fail`. For extraction, ask for JSON in the intent — e.g. `"Open
+or `fail`. `rejected` means a consequential step was declined or nobody
+could be asked; `suspended` means nobody answered in time, and
+`sessionRef` is set. For extraction, ask for JSON in the intent — e.g. `"Open
 https://shop.example/p/42 and return {\"name\":..., \"price_usd\":...}
 as JSON in the result field."` — the planner isn't schema-enforced, so
 keep the target shape explicit.
@@ -99,7 +146,13 @@ and `allowedHosts` (required); exactly one of `schemaRef` (the
 (`abort-on-first`, the default, or `continue`); `successIndicator` (a
 CSS selector that appears only after a successful submit — the most
 reliable success signal; without it, success means the URL changed);
-`credentialId`.
+`credentialId`; `confirm` and `sessionRef` (as for `browser_task`).
+
+Before the first submission the batch is confirmed **once**: the form
+URL, the submit control, the first row's values under the form's labels
+(password fields masked) and the row count. If it isn't approved,
+nothing is submitted: status `rejected` or `suspended`, `pending` equals
+the row count, and `error` says why.
 
 Row values may be strings, numbers or booleans; they are normalised to
 strings. Required fields are checked before any navigation.
@@ -108,11 +161,12 @@ Result:
 
 ```json
 {
-  "status": "done | partial | failed",
+  "status": "done | partial | failed | rejected | suspended",
   "mode": "abort-on-first",
   "successCount": 2, "failureCount": 0, "pending": 0,
   "rows": [ { "index": 0, "status": "success | validation-error | failed", "error": null } ],
-  "error": null
+  "error": null,
+  "sessionRef": null
 }
 ```
 
@@ -146,9 +200,21 @@ valid only within the snapshot they came from.
 
 - `snapshot()` — ref-annotated aria tree of the current page.
 - `navigate(url)` — load a URL; host must be on the allowlist.
-- `click(ref)` — click by ref.
-- `type(ref, text)` — fill by ref.
+- `click(ref)` — click by ref. A click that looks consequential (a verb
+  such as post, send, submit, delete, reply, share in the element's
+  accessible name, or the submit control of a `method=post` form) is
+  refused without a fresh `confirm` approval for that element; a
+  prohibited one is always refused.
+- `type(ref, text)` — fill by ref. Cancels any pending approval.
 - `wait_for(ref, timeoutSeconds?)` — wait for visibility.
+- `confirm(ref, action, summary)` — ask the human to approve the click
+  on `ref`. An approval is one-shot, bound to the element itself (its
+  DOM identity, so a re-snapshot that renumbers refs doesn't move it to
+  another element), its name and the page; typing, navigating or another
+  click cancels it. The payload lists the values typed on the page since
+  the last approved click. Any
+  other outcome ends the task, and every tool then answers "Task ended —
+  stop".
 - `done(summary, result?)` — mark complete.
 - `fail(reason)` — mark failed.
 

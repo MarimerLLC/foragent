@@ -221,6 +221,25 @@ responds. That is allowed, within bounds:
   Learn → review → execute (§5.5) stays as separate tool calls, because
   a review can take days.
 
+**Resuming (step 11).** A timed-out or refused hold returns status
+`suspended` (not an error) with a `sessionRef`: an opaque, 128-bit
+random handle to the saved `storageState`. The caller passes it back as
+the `sessionRef` argument of the same tool, and Foragent seeds the new
+context with that state (cookies and local storage, not the open page),
+so the planner starts again from the intent without logging in again.
+Refs are tenant-scoped (another tenant's ref reads as unknown, the same
+as an expired one), single-use (a resume consumes the ref), and live for
+`SessionStateLifetime` (default 1 hour). The store is also capped by
+count, per tenant (`MaxSessionStatesPerTenant`, default 8) and per pod
+(`MaxSessionStates`, default 64); saving beyond a cap evicts the oldest.
+The saved state is credential-class: never logged, never returned, only
+its ref. Step 11 keeps it in an in-memory store, so a pod restart drops
+it like an in-flight task (§3.6); step 12 persists it through the broker
+(§6.5). All of these are the `ForagentHold` config section. A call that
+has no way to ask a human at all is answered `rejected` at once: it
+takes no hold slot and saves no state, since a "retry later" could never
+succeed.
+
 ### 3.6 Concurrency
 
 - Foragent processes tool calls with one context each; the default
@@ -371,9 +390,9 @@ v0.2 A2A skill ids used hyphens).
 
 | Tool | Tier | Annotations | Description |
 |------|------|-------------|-------------|
-| `browser_task` | Generalist | `readOnly: false`, `destructive: true`, `openWorld: true` | Given intent, allowed-hosts list and optional URL, credential id and budgets (`maxSteps` default 60/max 150, `maxSeconds` default 120/max 600), plan and drive the browser to fulfill the intent. Uses RockBot skills + memory as priming. Returns `status` (`done` / `failed` / `incomplete`), `summary`, optional `result`, `steps` and `navigations`. |
+| `browser_task` | Generalist | `readOnly: false`, `destructive: true`, `openWorld: true` | Given intent, allowed-hosts list and optional URL, credential id and budgets (`maxSteps` default 60/max 150, `maxSeconds` default 120/max 600; time waiting for a confirmation doesn't count), plan and drive the browser to fulfill the intent. Uses RockBot skills + memory as priming. Optional `confirm` (`always` default / `never`, §5.7) and `sessionRef` (resume a suspended run, §3.5). Returns `status` (`done` / `failed` / `incomplete` / `rejected` / `suspended`), `summary`, optional `result`, `steps`, `navigations` and `sessionRef` (set when suspended). |
 | `learn_form_schema` | Specialist (phase 1) | `readOnly: true`, `destructive: false`, `idempotent: true`, `openWorld: true` | Given a URL, allowed hosts and optional form selector, introspect a form and return its schema — fields, types, dropdown dependencies, validation rules. Never submits. Persists the schema as a skill (§5.6) and returns it with the skill name. |
-| `execute_form_batch` | Specialist (phase 3) | `readOnly: false`, `destructive: true`, `openWorld: true` | Given a learned schema (`schemaRef` or inline `schema`), rows and allowed hosts, submit the form once per row. Reports per-row progress, carrying each row's outcome. Default mode `abort-on-first`; `continue` attempts every row. Handles partial failure. |
+| `execute_form_batch` | Specialist (phase 3) | `readOnly: false`, `destructive: true`, `openWorld: true` | Given a learned schema (`schemaRef` or inline `schema`), rows and allowed hosts, submit the form once per row. Reports per-row progress, carrying each row's outcome. Default mode `abort-on-first`; `continue` attempts every row. Handles partial failure. Confirms once per batch before the first submission; optional `confirm` and `sessionRef` as for `browser_task`. Status `rejected` or `suspended` means no row was submitted (`pending` = every row). |
 
 **Every tool:**
 
@@ -566,13 +585,45 @@ that step:
 - The prohibited list (§7.3) is absolute. Approval never unlocks a
   prohibited action.
 
+**How `browser_task` decides what to confirm (step 11).** The planner has
+a `confirm(ref, action, summary)` tool, and its system prompt tells it to
+call it immediately before clicking anything that posts, sends, submits,
+deletes or publishes. That rule is the primary control. `click` enforces
+it as a backstop: it describes the target element (role, accessible name,
+type, the form's method) and refuses a click that looks consequential —
+a consequential verb in its name, or the submit control of a
+`method=post` form — unless a matching approval exists. An approval is
+one-shot and bound to the element's DOM identity (its `id`, or its
+tag/position path), its name and the page, not to the ref, which may
+name another element after a re-snapshot. Typing, navigating or any
+other click cancels it, and an element that can't be inspected isn't
+clicked. The payload the human sees is the action, the planner's
+summary, the URL and the values typed on that page since the last
+approved click, under their labels, with password and one-time-code
+fields masked. A
+narrow prohibited-name list (create account, sign up, buy, purchase,
+pay, checkout, place order, transfer) is refused outright. The
+heuristic is a backstop, not a guarantee: a false positive costs one
+extra confirmation, a false negative falls back to the planner rule.
+
 **How the elicitation travels.** In task mode, elicitation goes through
 the task store (status `input_required`, answered with a task update) —
 the path RockBot uses. A plain call on a client that supports MRTR gets
 an `input_required` result with a sealed `requestState` and resumes when
-retried with the answer. A client with neither gets a clean failure.
+retried with the answer. A client with neither gets a clean failure
+(status `rejected`, with a summary saying how to call it instead).
 Both takeover and confirmation hold a browser context while the human
 responds, under the bounded hold of §3.5.
+
+For the MRTR path, Foragent's server is stateless and the SDK's own MRTR
+continuation needs a stateful transport, so Foragent parks the run
+itself: it keeps running in the background, independent of the HTTP
+request, and the `requestState` is a Data Protection token, time-limited
+to the hold timeout plus a margin, that names the run and question and is
+bound to the caller's tenant and the call's arguments. A tampered,
+expired, other-tenant or other-arguments token gets an error and nothing
+is done. A caller cancelling during a round cancels the run; between
+rounds only the hold timeout applies.
 
 ---
 
@@ -886,11 +937,14 @@ hard design questions until usage forces them.
     progress). Drop the A2A gateway, the RabbitMQ bus subscription and
     the A2A cancel registry; MCP cancellation replaces the registry.
     Upgrade to the current RockBot framework (0.19). Spec v0.3.
-11. **Confirmation + bounded hold.** Foragent-side confirmation
+11. **Confirmation + bounded hold — shipped.** Foragent-side confirmation
     elicitation before consequential steps, with the `confirm` policy
-    (§5.7). `HoldTimeout` / `MaxHeldContexts` and storage-state export
-    before waits (§3.5). Elicitation through the task store for tasks
-    and MRTR for plain calls.
+    (§5.7): the planner's `confirm` tool with a click-side backstop in
+    `browser_task`, one confirmation per batch in `execute_form_batch`.
+    `HoldTimeout` / `MaxHeldContexts` and storage-state export before
+    waits, with `suspended` results resumable by `sessionRef` (§3.5).
+    Elicitation through the task store for tasks, and MRTR with a parked
+    run for plain calls.
 12. **Takeover + session persistence.** The live-view takeover page, a
     URL-mode elicitation with a one-time token bound to task and caller,
     and `storageState` persisted through the broker and reused (§5.7,
@@ -1035,6 +1089,6 @@ need to be revisited.
 | 20 | Multi-phase flows (learn → review → execute) are expressed as separate tool calls, not one long-running task waiting for input. **Amended in v0.3:** the "never hold a context across a human wait" part is superseded by the bounded hold (#25); separate calls for review still stand. | Review gates are the caller's concern and can take days; holding browser state that long breaks the one-context-per-task model (§3.5). Takeover and confirmation are short in-task waits, bounded by #25. |
 | 21 | Serve Foragent over MCP (streamable HTTP + Tasks extension), and drop A2A | Every reason for A2A (#3) now has an MCP equivalent (§3.3). RockBot's MCP bridge is far more capable than its A2A path, and any MCP client can call Foragent. Tools stay task-level (#2, §3.2) — this is a transport change, not a move to a Playwright MCP server. |
 | 22 | Tool annotations drive the caller's gate: `browser_task` and `execute_form_batch` never claim `readOnlyHint: true` | RockBot's bridge routes any tool without `readOnlyHint: true` through its consequential-action gate. Claiming read-only on a tool that can post or submit would skip it. |
-| 23 | Foragent confirms consequential steps itself, with a per-call `confirm` policy (`always` default; `never` only for callers explicitly allowed) | The caller's gate approves the intent of the `browser_task` call; the irreversible click happens later inside Foragent's loop. Only Foragent sees the concrete payload at that moment. §7.3 stays absolute. |
+| 23 | Foragent confirms consequential steps itself, with a per-call `confirm` policy (`always` default; `never` only for callers explicitly allowed). Step 11: the planner calls a `confirm` tool before a consequential click, and `click` refuses one the classifier flags without a fresh approval. | The caller's gate approves the intent of the `browser_task` call; the irreversible click happens later inside Foragent's loop. Only Foragent sees the concrete payload at that moment. The planner rule is the control; the click-side check is a backstop. §7.3 stays absolute. |
 | 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. |
-| 25 | Bounded hold for in-task human waits: `HoldTimeout` (default 10 min), `MaxHeldContexts` per pod, `storageState` exported before waiting, resumable failure on timeout | Takeover and confirmation need a live context while a human responds. Bounding the wait keeps Chromium memory and isolation (§3.5–3.6) under control; saved state makes a timeout recoverable instead of lost. |
+| 25 | Bounded hold for in-task human waits: `HoldTimeout` (default 10 min), `MaxHeldContexts` per pod, `storageState` exported before waiting, resumable failure on timeout. Step 11: the resumable failure is status `suspended` with a tenant-scoped `sessionRef`, passed back as an argument. | Takeover and confirmation need a live context while a human responds. Bounding the wait keeps Chromium memory and isolation (§3.5–3.6) under control; saved state makes a timeout recoverable instead of lost. |

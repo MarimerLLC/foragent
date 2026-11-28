@@ -305,15 +305,17 @@ public class ExecuteFormBatchCapabilityTests
         JsonElement? schema = root.TryGetProperty("schema", out var s) ? s : null;
 
         return ExecuteFormBatchInput.Create(
-            Str("schemaRef"), schema, rows, hosts, Str("credentialId"), Str("mode"), Str("successIndicator"));
+            Str("schemaRef"), schema, rows, hosts, Str("credentialId"), Str("mode"), Str("successIndicator"),
+            Str("confirm"), Str("sessionRef"));
     }
 
+    /// <summary>Runs a batch; by default the confirmation is approved (<see cref="ProgressCapture"/>).</summary>
     private static Task<CapabilityOutcome<FormBatchResult>> RunAsync(
-        ExecuteFormBatchCapability cap, string json, ITaskInteraction? interaction = null)
+        ExecuteFormBatchCapability cap, string json, ITaskInteraction? interaction = null, ICallerContext? caller = null)
     {
         var (input, error) = CreateFromJson(json);
         Assert.Null(error);
-        return cap.ExecuteAsync(input!, interaction ?? NullTaskInteraction.Instance, CancellationToken.None);
+        return cap.ExecuteAsync(input!, caller ?? TestCaller.Default, interaction ?? new ProgressCapture(), CancellationToken.None);
     }
 
     internal static async Task SeedSchemaAsync(FakeSkillStore store, string name, FormSchema schema)
@@ -367,6 +369,15 @@ public class ExecuteFormBatchCapabilityTests
 
     private static (ExecuteFormBatchCapability Capability, StubBrowserSessionFactory Factory, FakeSkillStore Skills) Build()
     {
+        var (cap, factory, skills, _) = BuildWithConfirmation(TestConfirmation.Create());
+        return (cap, factory, skills);
+    }
+
+    internal static (ExecuteFormBatchCapability Capability, StubBrowserSessionFactory Factory, FakeSkillStore Skills,
+        Capabilities.Confirmation.InMemorySessionStateStore Store) BuildWithConfirmation(
+        (Capabilities.Confirmation.ConfirmationGate Gate, Capabilities.Confirmation.ContextHoldGate Holds,
+            Capabilities.Confirmation.InMemorySessionStateStore Store) confirmation)
+    {
         var factory = new StubBrowserSessionFactory();
         var skills = new FakeSkillStore();
         var broker = new ThrowingCredentialBroker();
@@ -374,8 +385,10 @@ public class ExecuteFormBatchCapabilityTests
             factory,
             broker,
             skills,
+            confirmation.Gate,
+            confirmation.Store,
             NullLogger<ExecuteFormBatchCapability>.Instance);
-        return (cap, factory, skills);
+        return (cap, factory, skills, confirmation.Store);
     }
 
     private sealed class ThrowingCredentialBroker : ICredentialBroker

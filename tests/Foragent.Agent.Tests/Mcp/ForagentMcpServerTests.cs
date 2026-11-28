@@ -127,7 +127,7 @@ public class ForagentMcpServerTests
         var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
         Assert.Equal("done", JsonDocument.Parse(text).RootElement.GetProperty("status").GetString());
 
-        Assert.Contains(progress.Values, v => v.Message == "Step 1: snapshot example.com");
+        await progress.WaitForAsync(v => v.Message == "Step 1: snapshot example.com");
     }
 
     [Fact]
@@ -243,7 +243,8 @@ public class ForagentMcpServerTests
     {
         await using var server = await ForagentServerHarness.StartAsync(new ScriptedChatClient());
         server.Browser.PageResponder = _ => ExecuteFormBatchCapabilityTests.SubmittingPage();
-        var client = await server.ConnectAsync();
+        // The batch is confirmed once (through MRTR, since this is a plain call).
+        var client = await server.ConnectAsync(elicit: ForagentServerHarness.Answer("approve"));
         var progress = new RecordingProgress();
         var schema = JsonSerializer.SerializeToElement(
             ExecuteFormBatchCapabilityTests.SampleSchema(), Capabilities.Forms.FormSchema.SerializerOptions);
@@ -266,7 +267,7 @@ public class ForagentMcpServerTests
         var structured = Assert.IsType<JsonElement>(result.StructuredContent);
         Assert.Equal("done", structured.GetProperty("status").GetString());
         Assert.Equal(2, structured.GetProperty("successCount").GetInt32());
-        Assert.Contains(progress.Values, v => v.Message == "Row 2 of 2: success" && v.Total == 2);
+        await progress.WaitForAsync(v => v.Message == "Row 2 of 2: success" && v.Total == 2);
         // Field values never appear in progress messages.
         Assert.DoesNotContain(progress.Values, v => (v.Message ?? "").Contains("a@example.com", StringComparison.Ordinal));
     }
@@ -422,6 +423,21 @@ public class ForagentMcpServerTests
         public void Report(ProgressNotificationValue value)
         {
             lock (_values) _values.Add(value);
+        }
+
+        /// <summary>
+        /// Waits for a matching notification. The client can deliver progress
+        /// after the call's result, so asserting right after the call races.
+        /// </summary>
+        public async Task WaitForAsync(Func<ProgressNotificationValue, bool> match)
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                if (Values.Any(match))
+                    return;
+                await Task.Delay(25);
+            }
+            Assert.Contains(Values, v => match(v));
         }
     }
 }

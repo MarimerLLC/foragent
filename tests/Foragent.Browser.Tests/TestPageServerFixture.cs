@@ -55,6 +55,31 @@ public sealed class TestPageServerFixture : IAsyncLifetime
 
         _app.MapGet("/not-found", () => Results.NotFound());
 
+        // Step 11: a compose form for DescribeRefAsync, and a cookie round trip
+        // for storage-state export/import.
+        _app.MapGet("/compose", () => Results.Content(
+            """
+            <!doctype html><html><head><title>Compose</title></head><body>
+              <form method="POST" action="/posted">
+                <label for="text">Post text</label><textarea id="text" name="text"></textarea>
+                <label for="pw">Password</label><input id="pw" name="pw" type="password" autocomplete="current-password">
+                <button>Post</button>
+              </form>
+              <form method="get" action="/search"><input name="q" aria-label="Query"><button formmethod="post">Save</button></form>
+              <a href="/plain">Home</a>
+            </body></html>
+            """, "text/html"));
+
+        _app.MapGet("/set-cookie", (HttpContext ctx) =>
+        {
+            ctx.Response.Cookies.Append("foragent-session", "kept-across-contexts");
+            return Results.Content("<html><head><title>set</title></head><body>set</body></html>", "text/html");
+        });
+
+        _app.MapGet("/echo-cookie", (HttpContext ctx) => Results.Content(
+            $"<html><head><title>echo</title></head><body><p id=\"cookie\">{ctx.Request.Cookies["foragent-session"] ?? "none"}</p></body></html>",
+            "text/html"));
+
         await _app.StartAsync();
         var server = _app.Services.GetRequiredService<IServer>();
         var addresses = server.Features.Get<IServerAddressesFeature>()!.Addresses;

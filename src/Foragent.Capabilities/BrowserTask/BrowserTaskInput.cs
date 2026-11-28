@@ -1,3 +1,5 @@
+using Foragent.Capabilities.Confirmation;
+
 namespace Foragent.Capabilities.BrowserTask;
 
 /// <summary>
@@ -19,8 +21,12 @@ public sealed record BrowserTaskInput
         string? credentialId,
         HostAllowlist allowlist,
         int maxSteps,
-        int maxSeconds)
+        int maxSeconds,
+        ConfirmPolicy confirm,
+        string? sessionRef)
     {
+        Confirm = confirm;
+        SessionRef = sessionRef;
         Intent = intent;
         Url = url;
         CredentialId = credentialId;
@@ -48,6 +54,20 @@ public sealed record BrowserTaskInput
     public int MaxSeconds { get; }
 
     /// <summary>
+    /// Whether to ask the human before consequential steps (spec §5.7 item 3).
+    /// The transport downgrades <see cref="ConfirmPolicy.Never"/> for callers
+    /// not allowed to skip confirmation (<see cref="WithConfirm"/>).
+    /// </summary>
+    public ConfirmPolicy Confirm { get; }
+
+    /// <summary>Optional ref of a saved session state to resume from (a suspended result's <c>sessionRef</c>).</summary>
+    public string? SessionRef { get; }
+
+    /// <summary>The same input with a different confirmation policy.</summary>
+    public BrowserTaskInput WithConfirm(ConfirmPolicy confirm) =>
+        new(Intent, Url, CredentialId, Allowlist, MaxSteps, MaxSeconds, confirm, SessionRef);
+
+    /// <summary>
     /// Validates the raw arguments. Returns the input, or an error message
     /// fit to show the caller.
     /// </summary>
@@ -57,7 +77,9 @@ public sealed record BrowserTaskInput
         string? url = null,
         string? credentialId = null,
         int? maxSteps = null,
-        int? maxSeconds = null)
+        int? maxSeconds = null,
+        string? confirm = null,
+        string? sessionRef = null)
     {
         if (string.IsNullOrWhiteSpace(intent))
             return Fail("Missing 'intent' — a natural-language description of what to do.");
@@ -87,6 +109,10 @@ public sealed record BrowserTaskInput
                 return Fail($"Starting URL host '{parsedUrl.Host}' is not in the allowlist.");
         }
 
+        var (policy, confirmError) = ConfirmPolicyParser.Parse(confirm);
+        if (policy is null)
+            return Fail(confirmError!);
+
         var steps = Math.Clamp(maxSteps ?? DefaultMaxSteps, 1, CeilingMaxSteps);
         var seconds = Math.Clamp(maxSeconds ?? DefaultMaxSeconds, 1, CeilingMaxSeconds);
 
@@ -96,7 +122,9 @@ public sealed record BrowserTaskInput
             string.IsNullOrWhiteSpace(credentialId) ? null : credentialId.Trim(),
             allowlist,
             steps,
-            seconds), null);
+            seconds,
+            policy.Value,
+            string.IsNullOrWhiteSpace(sessionRef) ? null : sessionRef.Trim()), null);
     }
 
     private static (BrowserTaskInput?, string?) Fail(string message) => (null, message);

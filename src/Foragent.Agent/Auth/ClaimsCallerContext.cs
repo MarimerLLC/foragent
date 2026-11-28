@@ -11,15 +11,18 @@ namespace Foragent.Agent.Auth;
 /// </summary>
 internal sealed class ClaimsCallerContext : ICallerContext
 {
-    private ClaimsCallerContext(string callerId, string tenantId)
+    private ClaimsCallerContext(string callerId, string tenantId, bool allowConfirmNever)
     {
         CallerId = callerId;
         TenantId = tenantId;
+        AllowConfirmNever = allowConfirmNever;
     }
 
     public string CallerId { get; }
 
     public string TenantId { get; }
+
+    public bool AllowConfirmNever { get; }
 
     public static ICallerContext From(ClaimsPrincipal? user)
     {
@@ -27,6 +30,8 @@ internal sealed class ClaimsCallerContext : ICallerContext
         if (string.IsNullOrWhiteSpace(caller))
             return AnonymousCallerContext.Instance;
         var tenant = user!.FindFirst(ApiKeyAuthenticationHandler.TenantIdClaim)?.Value;
-        return new ClaimsCallerContext(caller, string.IsNullOrWhiteSpace(tenant) ? caller : tenant);
+        var allowNever = string.Equals(
+            user.FindFirst(ApiKeyAuthenticationHandler.AllowConfirmNeverClaim)?.Value, "true", StringComparison.Ordinal);
+        return new ClaimsCallerContext(caller, string.IsNullOrWhiteSpace(tenant) ? caller : tenant, allowNever);
     }
 }
