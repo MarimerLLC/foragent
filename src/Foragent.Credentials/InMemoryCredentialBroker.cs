@@ -10,8 +10,17 @@ namespace Foragent.Credentials;
 /// broker instead.
 /// </summary>
 public sealed class InMemoryCredentialBroker(
-    IOptionsMonitor<InMemoryCredentialBrokerOptions> options) : ICredentialBroker
+    IOptionsMonitor<InMemoryCredentialBrokerOptions> options) : ICredentialBroker, ICredentialCatalog
 {
+    public Task<IReadOnlyList<CredentialDescriptor>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<CredentialDescriptor> list = [.. options.CurrentValue.Credentials
+            .OrderBy(kvp => kvp.Key, StringComparer.Ordinal)
+            .Select(kvp => new CredentialDescriptor(kvp.Key, kvp.Value.Kind))];
+        return Task.FromResult(list);
+    }
+
     public Task<CredentialReference> ResolveAsync(
         string credentialId, CancellationToken cancellationToken = default)
     {

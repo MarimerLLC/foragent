@@ -1,7 +1,7 @@
 namespace Foragent.Browser;
 
 /// <summary>
-/// Isolated browser context for a single A2A task. Disposal closes the
+/// Isolated browser context for a single tool call. Disposal closes the
 /// underlying browser context (cookies, storage, cache). The surrounding
 /// <see cref="IBrowser"/> instance is long-lived and shared across sessions;
 /// see spec §3.5.
@@ -23,7 +23,7 @@ public interface IBrowserSession : IAsyncDisposable
     /// and ref-based interactions resolved via Playwright's <c>aria-ref=eN</c>
     /// locator dialect. No initial URL is required; the planner drives
     /// navigation through its own tool calls. Used by the
-    /// <c>browser-task</c> generalist (spec §5.2).
+    /// <c>browser_task</c> generalist (spec §5.2).
     /// </summary>
     Task<IBrowserAgentPage> OpenAgentPageAsync(CancellationToken cancellationToken = default);
 }
@@ -145,7 +145,7 @@ public interface IBrowserAgentPage : IAsyncDisposable
 
 /// <summary>
 /// A deterministic rendering of an HTML form. Produced by
-/// <see cref="IBrowserPage.ScanFormAsync"/>; the <c>learn-form-schema</c>
+/// <see cref="IBrowserPage.ScanFormAsync"/>; the <c>learn_form_schema</c>
 /// capability lifts this into the wire-level <c>FormSchema</c> with optional
 /// LLM enrichment (dropdown dependencies, validation hints).
 /// </summary>

@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging;
 namespace Foragent.Capabilities.BrowserTask;
 
 /// <summary>
-/// The tool surface exposed to the planner LLM for a single browser-task
+/// The tool surface exposed to the planner LLM for a single browser_task
 /// run. Methods are wrapped into <see cref="AIFunction"/> instances via
 /// <see cref="AIFunctionFactory.Create(Delegate, AIFunctionFactoryOptions)"/>.
 /// The <see cref="FunctionInvokingChatClient"/> that wraps Foragent's
@@ -20,19 +20,33 @@ internal sealed class BrowserTaskTools
     private readonly IBrowserAgentPage _page;
     private readonly BrowserTaskState _state;
     private readonly HostAllowlist _allowlist;
+    private readonly ITaskInteraction _interaction;
     private readonly ILogger _logger;
 
     public BrowserTaskTools(
         IBrowserAgentPage page,
         BrowserTaskState state,
         HostAllowlist allowlist,
+        ITaskInteraction interaction,
         ILogger logger)
     {
         _page = page;
         _state = state;
         _allowlist = allowlist;
+        _interaction = interaction;
         _logger = logger;
     }
+
+    /// <summary>
+    /// Reports one planner step to the caller. The message names the action
+    /// and its target (URL host, element ref) but never typed text, which may
+    /// be sensitive.
+    /// </summary>
+    private Task ReportStepAsync(string action) =>
+        _interaction.ReportProgressAsync(
+            $"Step {_state.Steps}: {action}",
+            _state.Steps,
+            _state.MaxSteps == int.MaxValue ? null : _state.MaxSteps);
 
     public AIFunction[] BuildFunctions() =>
     [
@@ -77,7 +91,8 @@ internal sealed class BrowserTaskTools
         var title = await _page.GetTitleAsync();
         var snapshot = await _page.AriaSnapshotAsync();
         _state.RecordNavigation(url);
-        _logger.LogInformation("browser-task step {Step}: snapshot {Url}", _state.Steps, url);
+        _logger.LogInformation("browser_task step {Step}: snapshot {Url}", _state.Steps, url);
+        await ReportStepAsync($"snapshot {url.Host}");
         return $"Url: {url}\nTitle: {title ?? "(none)"}\n\n{snapshot}";
     }
 
@@ -94,7 +109,8 @@ internal sealed class BrowserTaskTools
             return $"Rejected: host '{target.Host}' is not on the allowlist.";
         await _page.NavigateAsync(target);
         _state.RecordNavigation(target);
-        _logger.LogInformation("browser-task step {Step}: navigate {Url}", _state.Steps, target);
+        _logger.LogInformation("browser_task step {Step}: navigate {Url}", _state.Steps, target);
+        await ReportStepAsync($"navigate {target.Host}");
         return $"Loaded {target}. Call snapshot to see the page.";
     }
 
@@ -105,7 +121,8 @@ internal sealed class BrowserTaskTools
         if (_state.BudgetExhausted) return BudgetMessage;
         _state.IncrementStep();
         await _page.ClickByRefAsync(@ref);
-        _logger.LogInformation("browser-task step {Step}: click ref={Ref}", _state.Steps, @ref);
+        _logger.LogInformation("browser_task step {Step}: click ref={Ref}", _state.Steps, @ref);
+        await ReportStepAsync($"click {@ref}");
         return $"Clicked {@ref}. Call snapshot to see the resulting page.";
     }
 
@@ -118,8 +135,9 @@ internal sealed class BrowserTaskTools
         _state.IncrementStep();
         await _page.TypeByRefAsync(@ref, text);
         // Never log the value — may be a password or other sensitive content.
-        _logger.LogInformation("browser-task step {Step}: type ref={Ref} ({Length} chars)",
+        _logger.LogInformation("browser_task step {Step}: type ref={Ref} ({Length} chars)",
             _state.Steps, @ref, text.Length);
+        await ReportStepAsync($"type into {@ref}");
         return $"Typed into {@ref}.";
     }
 
@@ -148,7 +166,7 @@ internal sealed class BrowserTaskTools
         [Description("Optional structured result text (JSON, extracted value, etc.). Omit if no result is expected.")] string? result = null)
     {
         _state.Completed(summary, result);
-        _logger.LogInformation("browser-task done after {Steps} step(s): {Summary}", _state.Steps, summary);
+        _logger.LogInformation("browser_task done after {Steps} step(s): {Summary}", _state.Steps, summary);
         return "Task marked complete. Stop emitting tool calls.";
     }
 
@@ -157,14 +175,14 @@ internal sealed class BrowserTaskTools
         [Description("Reason the task could not complete.")] string reason)
     {
         _state.Failed(reason);
-        _logger.LogWarning("browser-task failed after {Steps} step(s): {Reason}", _state.Steps, reason);
+        _logger.LogWarning("browser_task failed after {Steps} step(s): {Reason}", _state.Steps, reason);
         return "Task marked failed. Stop emitting tool calls.";
     }
 }
 
 /// <summary>
 /// Shared state between the tool surface and the capability wrapper. Not
-/// thread-safe — a browser-task runs one tool at a time inside the
+/// thread-safe — a browser_task runs one tool at a time inside the
 /// function-invoking chat client.
 /// </summary>
 internal sealed class BrowserTaskState

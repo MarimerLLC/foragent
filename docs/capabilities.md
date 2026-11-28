@@ -1,86 +1,138 @@
 # Capabilities
 
-Foragent exposes browser operations as discrete A2A capabilities. Callers
-invoke capabilities by name; Foragent handles the browser mechanics.
+Foragent exposes browser operations as task-level **MCP tools** (spec
+v0.3 §5.2), served over streamable HTTP at `/mcp`. Callers say *what* to
+do; Foragent handles the browser mechanics. It is not a Playwright MCP
+server: the page loop, aria snapshots and credentials stay inside
+Foragent.
 
-## Advertised capabilities (v0.2)
+## Connecting
 
-- `browser-task` — **generalist**, spec §5.2. LLM-in-the-loop planner that
-  drives a real browser to accomplish a free-form intent. Shipped in
-  step 6; step 7 added skills + memory priming (spec §5.6).
-- `learn-form-schema` — specialist (phase-1, spec §5.5). Introspects a
-  form and returns a typed `FormSchema` persisted at `sites/{host}/forms/{slug}`.
-- `execute-form-batch` — specialist (phase-3, spec §5.5). Submits rows
-  against a learned schema, streaming per-row progress over A2A.
+- Endpoint: `POST /mcp` (MCP streamable HTTP, stateless).
+- Auth: an API key, sent as `X-Api-Key: <key>` or
+  `Authorization: Bearer <key>`. Keys are configured as
+  `ApiKeys:{key}:CallerId` (optional `ApiKeys:{key}:TenantId`). The
+  caller identity comes from the key, never from tool arguments (§7.5).
+- Every tool runs as an **MCP task** when the client opts in (Tasks
+  extension, execution mode `optional`), and as a plain call otherwise.
+- Every tool reports **progress notifications** and honours cancellation.
+- Results come back as `structuredContent` (each tool advertises an
+  `outputSchema`) plus the same JSON as a text block. Caller-facing
+  failures (bad input, unknown credential, no form found) are
+  `isError: true` results with a plain-text explanation.
 
-Three v0.1/v0.2 specialists have been removed as `browser-task` subsumes
-them. The project is pre-public so no deprecation path was required:
+## Tools
 
-- `post-to-site` — removed in step 7. `browser-task` + the seeded
-  `sites/bsky-app/login` skill cover the use case.
-- `fetch-page-title` — removed in step 9. Was a milestone-1 smoke
-  target; `browser-task` with a simple intent produces the same result.
-- `extract-structured-data` — removed in step 9. `browser-task` with a
-  "return JSON: {…}" intent produces the same result. Its typed input
-  shape also lacked the mandatory allowlist required by spec §7.1; the
-  generalist enforces that by design.
+| Tool | Annotations | Use for |
+|------|-------------|---------|
+| `browser_task` | `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true` | Anything free-form: read or extract, multi-step navigation, fill and submit, post. |
+| `learn_form_schema` | `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true` | Phase 1 of learn → review → execute: learn a form's structure without submitting. |
+| `execute_form_batch` | `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true` | Phase 3: submit many rows against a learned schema. |
 
-## `browser-task` input shape
+The annotations are deliberate. RockBot's MCP bridge routes every tool
+without `readOnlyHint: true` through its consequential-action gate, so
+the two tools that can change the world never claim to be read-only
+(spec Appendix A #22).
 
-JSON in the first text part, or field-by-field metadata:
+### `browser_task`
 
-```json
-{
-  "intent": "free-form description of what to accomplish",
-  "allowedHosts": ["bsky.app", "*.example.com", "*"],
-  "url": "optional absolute http(s) starting URL",
-  "credentialId": "optional broker reference",
-  "maxSteps": 60,
-  "maxSeconds": 120
-}
-```
+Arguments:
 
-- `intent` — required. Free-form.
-- `allowedHosts` — required, non-empty (spec §7.1). An empty list rejects.
-  Supports exact hosts, `*.domain` subdomain wildcards, and `*` for
-  unrestricted. Off-list navigations are aborted inside the browser
-  context before Playwright issues the request.
-- `url` — optional. If provided, must match the allowlist.
-- `credentialId` — optional. Resolved but not exposed to the planner
-  yet; reserved for a typed login tool in a later step.
-- `maxSteps` — default 60, ceiling 150. Enforced tool-side via
-  `BrowserTaskState.BudgetExhausted`; once exceeded, tools return a
-  "call done or fail" message and refuse further work.
-- `maxSeconds` — default 120, ceiling 600. Enforced via a linked
-  `CancellationTokenSource`.
+| Name | Required | Notes |
+|------|----------|-------|
+| `intent` | yes | What to accomplish, in plain language. Include any value you want back. Never put secrets here. |
+| `allowedHosts` | yes | Non-empty (§7.1). Exact hosts (`bsky.app`), subdomain wildcards (`*.example.com`, which doesn't match `example.com` itself), or `*`. Off-list navigations are aborted inside the browser context before Playwright issues the request. |
+| `url` | no | Absolute http(s) start URL; must be inside `allowedHosts`. |
+| `credentialId` | no | A credential **id** from `foragent://credentials`, never a value. Resolved inside Foragent; not yet consumed by the planner (step 12 uses it for session reuse). |
+| `maxSteps` | no | Default 60, ceiling 150. Enforced tool-side; once exhausted, planner tools return "call done or fail". |
+| `maxSeconds` | no | Default 120, ceiling 600. Wall-clock, enforced with a linked cancellation token. |
 
-## `browser-task` output shape
-
-A JSON object in a single text part:
+Result:
 
 ```json
 {
-  "status": "done" | "failed" | "incomplete",
+  "status": "done | failed | incomplete",
   "summary": "one-sentence human-readable result",
-  "result": "optional structured result text (e.g. extracted value)",
+  "result": "optional value the intent asked for (e.g. JSON text)",
   "steps": 7,
   "navigations": ["https://host/path", "..."]
 }
 ```
 
-`incomplete` means the budget was exhausted before `done`/`fail` was
-called. For extraction-style tasks, instruct the planner to return JSON
-via the `result` field — e.g. intent `"Open https://shop.example/p/42
-and return {\"name\":..., \"price_usd\":...} as JSON in the result
-field."`. The planner is not schema-enforced the way
-`extract-structured-data` used to be, so keep the target shape explicit
-in the intent.
+`incomplete` means the budget ran out before the planner called `done`
+or `fail`. For extraction, ask for JSON in the intent — e.g. `"Open
+https://shop.example/p/42 and return {\"name\":..., \"price_usd\":...}
+as JSON in the result field."` — the planner isn't schema-enforced, so
+keep the target shape explicit.
 
-## `browser-task` tool surface
+Progress: one notification per planner step, e.g. `Step 3: click e12`
+or `Step 4: type into e7`. Messages name the action and its target
+(URL host or element ref), never typed text.
 
-Exposed to the planner via `[AIFunction]` wrappers over `IChatClient`
-(spec Appendix A #16 — no MCP sidecar). Refs are Playwright aria-ref ids
-and are valid only within the snapshot they came from.
+### `learn_form_schema`
+
+Arguments: `url` and `allowedHosts` (required); `formSelector` (when the
+page has more than one form), `credentialId`, `skillName` (defaults to
+`sites/{host}/forms/{slug}`), `intent` (stored in the primer).
+
+Navigates, scans the form deterministically (no LLM for structure), and
+runs one LLM pass to infer field dependencies and a note — skipped when
+the form has no select or radio fields. Never submits. Persists the
+schema as a skill with a `schema.json` resource and returns:
+
+```json
+{ "status": "done", "skillName": "sites/example-com/forms/contact", "schema": { "version": 1, "url": "...", "fields": [ ... ] } }
+```
+
+Field `type`s are camelCase strings (`text`, `email`, `textArea`,
+`select`, `radio`, `checkbox`, …) — the same shape `execute_form_batch`
+accepts inline.
+
+### `execute_form_batch`
+
+Arguments: `rows` (array of objects keyed by the schema's field names)
+and `allowedHosts` (required); exactly one of `schemaRef` (the
+`skillName` from `learn_form_schema`) or `schema` (inline); `mode`
+(`abort-on-first`, the default, or `continue`); `successIndicator` (a
+CSS selector that appears only after a successful submit — the most
+reliable success signal; without it, success means the URL changed);
+`credentialId`.
+
+Row values may be strings, numbers or booleans; they are normalised to
+strings. Required fields are checked before any navigation.
+
+Result:
+
+```json
+{
+  "status": "done | partial | failed",
+  "mode": "abort-on-first",
+  "successCount": 2, "failureCount": 0, "pending": 0,
+  "rows": [ { "index": 0, "status": "success | validation-error | failed", "error": null } ]
+}
+```
+
+Progress: `Submitting row N of M` before each row and `Row N of M:
+<status>` after it, with `progress`/`total` counting rows. A caller that
+loses the final result still knows which rows went through. Field values
+never appear in progress messages or logs.
+
+File uploads and multi-step wizards are out of scope.
+
+## Resources
+
+| URI | Content |
+|-----|---------|
+| `foragent://credentials` | `{"credentials":[{"id":"bluesky-rocky","kind":"username-password"}]}` — ids and kinds only, never values (§6.4). |
+| `foragent://skills` | Site knowledge under `sites/`: name, summary, `hasSchema` (usable as `schemaRef`), and its resource URI. |
+| `foragent://skills/{+name}` | One site skill's markdown, e.g. `foragent://skills/sites/bsky-app/login`. |
+| `foragent://schemas/{+name}` | A saved form schema (`schema.json`). |
+
+## Planner tool surface (inside `browser_task`)
+
+Not exposed over MCP. These are `AIFunction`s the planner model calls in
+process (spec Appendix A #16). Refs are Playwright aria-ref ids and are
+valid only within the snapshot they came from.
 
 - `snapshot()` — ref-annotated aria tree of the current page.
 - `navigate(url)` — load a URL; host must be on the allowlist.
@@ -90,13 +142,26 @@ and are valid only within the snapshot they came from.
 - `done(summary, result?)` — mark complete.
 - `fail(reason)` — mark failed.
 
+## Removed capabilities
+
+The project is pre-public, so no deprecation path was required:
+
+- `post-to-site` — removed in step 7. `browser_task` + the seeded
+  `sites/bsky-app/login` skill cover the use case.
+- `fetch-page-title`, `extract-structured-data` — removed in step 9.
+  `browser_task` produces the same results; `extract-structured-data`
+  also lacked the mandatory allowlist (§7.1).
+- The A2A skills `browser-task`, `learn-form-schema`,
+  `execute-form-batch` — replaced in step 10 by the MCP tools above,
+  with the same contracts.
+
 ## Design principles
 
 - Capabilities operate at the task level, not at the DOM-operation level.
-- Each capability invocation gets an isolated `BrowserContext` (spec §3.5).
+- Each tool call gets an isolated `BrowserContext` (spec §3.5).
 - Per-task host allowlists are mandatory (spec §7.1).
-- Credential references are passed by ID; values are resolved inside
-  Foragent and never cross A2A boundaries (spec §6.1).
+- Credentials are passed by id; values are resolved inside Foragent and
+  never appear in tool arguments, results, progress or logs (spec §6.1).
 - Prohibited capabilities — account creation, financial transactions,
   modifying security permissions — are out of scope regardless of
   implementation ease (spec §7.3).

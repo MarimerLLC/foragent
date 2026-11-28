@@ -1,39 +1,60 @@
 # Architecture
 
-> TODO: This document is a placeholder. The architecture will be documented
-> once the initial implementation is complete.
+The governing design is [`foragent-specification.md`](foragent-specification.md)
+(v0.3). This page is the short map.
 
-## Overview
-
-Foragent is structured in three layers:
+## Layers
 
 ```
-A2A Callers
-    │
+MCP callers (RockBot, Claude Code, the MCP aggregator, …)
+    │  streamable HTTP /mcp — tools, resources, Tasks, progress
     ▼
-┌─────────────────────┐
-│   Foragent.Agent    │  A2A server host — receives tasks, returns results
-└──────────┬──────────┘
-           │
-    ┌──────┴───────┐
-    ▼              ▼
+┌──────────────────────────┐
+│     Foragent.Agent       │  MCP server host: API-key auth, ForagentTools,
+│                          │  ForagentResources, Tasks extension, RockBot
+│                          │  host (LLM tiers, skills, memory, dreams)
+└────────────┬─────────────┘
+             │ typed input → CapabilityOutcome<T>, ITaskInteraction
+      ┌──────┴────────┐
+      ▼               ▼
 ┌──────────────┐  ┌──────────────────┐
-│  Foragent.   │  │  Foragent.       │
-│  Capabilities│  │  Credentials     │
+│  Foragent.   │  │  Foragent.       │  ICredentialBroker (resolve by id),
+│  Capabilities│  │  Credentials     │  ICredentialCatalog (ids only)
 └──────┬───────┘  └──────────────────┘
        │
        ▼
 ┌──────────────┐
-│  Foragent.   │  Playwright wrapper — isolated browser context per task
-│  Browser     │
+│  Foragent.   │  Playwright wrapper — one shared Chromium, an isolated
+│  Browser     │  BrowserContext per tool call, allowlist routing
 └──────────────┘
 ```
 
-## TODO sections
+- **Foragent.Agent** maps each capability to an MCP tool. It owns the
+  transport concerns: authentication (the caller and tenant come from the
+  API key), annotations, structured results, progress, task mode and
+  cancellation.
+- **Foragent.Capabilities** holds the product logic with no transport
+  types. Each capability takes a validated input record, reports through
+  `ITaskInteraction`, and returns `CapabilityOutcome<T>` — a typed value
+  or a caller-facing error.
+- **Foragent.Browser** wraps Playwright. Capabilities never touch
+  Playwright types directly.
+- **Foragent.Credentials** resolves credential ids inside the process.
 
-- [ ] Agent loop design
-- [ ] Session lifecycle (browser context per task)
-- [ ] Credential flow (ICredentialBroker pattern)
-- [ ] A2A capability advertisement
-- [ ] LLM integration via Microsoft.Extensions.AI
-- [ ] Multi-tenant isolation
+## Request flow (`browser_task`)
+
+1. The MCP SDK authenticates the request and binds the arguments.
+2. `ForagentTools` validates them with `BrowserTaskInput.Create`
+   (allowlist, URL, budgets); a bad call returns an `isError` result.
+3. `BrowserTaskCapability` resolves any credential id, opens an
+   allowlist-scoped context, primes the planner from skills and memory,
+   and runs the model ↔ tool loop until `done`, `fail` or the budget.
+4. Each planner step reports progress (action and target only).
+5. On success it writes a learned skill; the typed result goes back as
+   structured content.
+
+## Human in the loop
+
+Steps 11–12 add Foragent-side confirmation before consequential steps
+and a takeover view for login, captcha and 2FA walls, both through MCP
+elicitation and under a bounded context hold. See spec §3.5 and §5.7.

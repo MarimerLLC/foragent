@@ -1,34 +1,31 @@
 # End-to-end dev harness for Foragent.
 #
 # Stands up:
-#   - rabbitmq        — shared bus (RockBot agents are bus-subscribed)
-#   - foragent        — this project; exposes HTTP A2A on port 5210
-#   - rockbot-init    — seeds /data/agent with RockBot profile + well-known-agents.json
-#                       pointing at foragent
-#   - rockbot         — rockylhotka/rockbot-agent:0.9.15, configured to know Foragent
-#                       as an A2A peer it can delegate tasks to. 0.9.11 brings
-#                       the structured-data invoke_agent surface (PR #291) so
-#                       RockBot can consume Foragent's FormSchema JSON results
-#                       natively, not as text.
-#   - blazor          — rockylhotka/rockbot-blazor:latest, web UI for chatting with
-#                       the rockbot agent. Open http://localhost:8080 to test.
+#   - foragent        — this project; an MCP server at http://localhost:5210/mcp
+#   - rabbitmq        — RockBot's own message bus (Foragent doesn't use it)
+#   - rockbot-init    — seeds /data/agent with RockBot's profile plus an
+#                       mcp.json that registers Foragent as an MCP server
+#   - rockbot         — rockylhotka/rockbot-agent:0.19.0, which calls Foragent's
+#                       tools through its MCP bridge
+#   - blazor          — rockylhotka/rockbot-blazor:0.19.0, web UI for chatting
+#                       with the rockbot agent. Open http://localhost:8080.
 #
 # Run:
 #   docker compose up --build
 #
-# Smoke-test Foragent directly (skips RockBot entirely):
-#   curl http://localhost:5210/.well-known/agent-card.json
-#   curl -X POST http://localhost:5210/ \
+# Smoke-test Foragent directly over MCP (skips RockBot entirely):
+#   dotnet run --project samples/Foragent.Sample.Console -- http://localhost:5210/mcp
+# with FORAGENT_API_KEY=rockbot-calls-foragent. Or by hand with curl:
+#   curl -X POST http://localhost:5210/mcp \
 #     -H "X-Api-Key: rockbot-calls-foragent" \
 #     -H "Content-Type: application/json" \
-#     -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"ROLE_USER","messageId":"m1","parts":[{"text":"{\"intent\":\"fetch the page title\",\"url\":\"https://example.com\",\"allowedHosts\":[\"example.com\"]}"}]},"metadata":{"skill":"browser-task"}}}'
-# Note: the A2A v1-preview schema uses protobuf-style enum values (ROLE_USER, not "user")
-# and parts are bare {"text":"..."} objects — no "kind" field.
+#     -H "Accept: application/json, text/event-stream" \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 #
 # RockBot's LLM config is passed through from .env (see .env.example for the shape —
 # `cp .env.example .env` and fill in your key). Without it the agent falls back to
-# EchoChatClient and won't reason its way to invoke_agent — but foragent itself is
-# exercised end-to-end by the curl above.
+# EchoChatClient and won't reason its way to Foragent's tools — but Foragent itself
+# is exercised end-to-end by the smoke tests above.
 
 name: foragent
 
@@ -56,7 +53,7 @@ services:
     # rockbot-init pattern. Subsequent boots skip the mkdir+chown if already set.
     image: busybox:latest
     user: root
-    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory && chmod -R 777 /data/foragent"]
+    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log && chmod -R 777 /data/foragent"]
     volumes:
       - foragent-data:/data/foragent
 
@@ -64,26 +61,17 @@ services:
     build:
       context: .
     depends_on:
-      rabbitmq:
-        condition: service_healthy
       foragent-init:
         condition: service_completed_successfully
     ports:
       - "5210:8080"
     environment:
       ASPNETCORE_URLS: http://+:8080
-      RabbitMq__HostName: rabbitmq
-      RabbitMq__Port: "5672"
-      RabbitMq__UserName: foragent
-      RabbitMq__Password: foragent
-      RabbitMq__VirtualHost: /
-      Gateway__AgentName: Foragent
-      Gateway__InternalAgentName: Foragent
-      Gateway__Description: "Browser agent — browser-task (generalist), learn-form-schema, execute-form-batch"
-      # RockBot will call Foragent with header X-Api-Key: rockbot-calls-foragent
-      ApiKeys__rockbot-calls-foragent__AgentId: RockBot
-      ApiKeys__rockbot-calls-foragent__DisplayName: RockBot
-      # LLM required for the browser-task planner and form-schema enrichment.
+      # RockBot calls Foragent with header X-Api-Key: rockbot-calls-foragent
+      # (see deploy/rockbot-seed/mcp.json). The key maps to the caller id used
+      # for audit logs and tenancy (spec §7.5).
+      ApiKeys__rockbot-calls-foragent__CallerId: RockBot
+      # LLM required for the browser_task planner and form-schema enrichment.
       # Namespaced so Foragent can point at a different model than the RockBot side.
       ForagentLlm__Endpoint: ${FORAGENT_LLM_ENDPOINT:?FORAGENT_LLM_ENDPOINT is required}
       ForagentLlm__ModelId: ${FORAGENT_LLM_MODEL_ID:?FORAGENT_LLM_MODEL_ID is required}
@@ -95,19 +83,20 @@ services:
       ForagentEmbeddings__Endpoint: ${FORAGENT_EMBEDDINGS_ENDPOINT:-}
       ForagentEmbeddings__ModelId: ${FORAGENT_EMBEDDINGS_MODEL_ID:-}
       ForagentEmbeddings__ApiKey: ${FORAGENT_EMBEDDINGS_API_KEY:-}
-      # Step 7: skills + long-term memory (spec §5.6). Paths align with the
-      # mounted volume below so learned site knowledge survives restarts.
+      # Skills + long-term memory (spec §5.6). Paths align with the mounted
+      # volume below so learned site knowledge survives restarts.
       ForagentMemory__SkillsPath: /data/foragent/skills
       ForagentMemory__MemoryPath: /data/foragent/memory
-      # Step 7.5: daily dream pass to consolidate accumulated skills +
-      # memory. Disabled by default in appsettings.json so `dotnet run` smoke
-      # tests don't burn tokens; opt-in here because the compose harness is
-      # the "full operating mode" shape. CronSchedule default is 03:00 UTC
-      # daily — override via ForagentDreams__CronSchedule if needed.
+      ForagentMemory__ToolCallLogPath: /data/foragent/tool-call-log
+      # Daily dream pass to consolidate accumulated skills + memory. Disabled
+      # by default in appsettings.json so `dotnet run` smoke tests don't burn
+      # tokens; opt-in here because the compose harness is the "full operating
+      # mode" shape. CronSchedule default is 03:00 UTC daily — override via
+      # ForagentDreams__CronSchedule if needed.
       ForagentDreams__Enabled: "true"
-      # Optional Bluesky credential used by future credentialed browser-task
-      # runs. Flat id (no slashes) because env-var keys use __ to separate
-      # config segments. Leave unset to disable.
+      # Optional Bluesky credential. Flat id (no slashes) because env-var keys
+      # use __ to separate config segments. Callers see the id in the
+      # foragent://credentials resource, never the values. Leave unset to disable.
       Credentials__bluesky-rocky__Kind: username-password
       Credentials__bluesky-rocky__Values__identifier: ${FORAGENT_BLUESKY_IDENTIFIER:-}
       Credentials__bluesky-rocky__Values__password: ${FORAGENT_BLUESKY_APP_PASSWORD:-}
@@ -115,7 +104,7 @@ services:
       - foragent-data:/data/foragent
 
   rockbot-init:
-    image: rockylhotka/rockbot-agent:0.9.15
+    image: rockylhotka/rockbot-agent:0.19.0
     user: root
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -130,9 +119,9 @@ services:
           [ -f "$$src" ] && [ ! -s "$$dst" ] && cp "$$src" "$$dst"
         done
         cp /seed/agent-name.md /data/agent/agent-name.md
-        cp /seed/well-known-agents.json /data/agent/well-known-agents.json
-        [ ! -s /data/agent/agent-trust.json ] && cp /seed/agent-trust.json /data/agent/agent-trust.json
-        [ ! -f /data/agent/mcp.json ] && echo '{"mcpServers":{}}' > /data/agent/mcp.json
+        # Register Foragent as an MCP server. Only on first boot, so servers
+        # added through RockBot's own MCP management survive restarts.
+        [ ! -s /data/agent/mcp.json ] && cp /seed/mcp.json /data/agent/mcp.json
         for model_dir in /app/model-behaviors/*/; do
           [ -d "$$model_dir" ] || continue
           model_name=$$(basename "$$model_dir")
@@ -151,7 +140,7 @@ services:
       - ./deploy/rockbot-seed:/seed:ro
 
   rockbot:
-    image: rockylhotka/rockbot-agent:0.9.15
+    image: rockylhotka/rockbot-agent:0.19.0
     depends_on:
       rockbot-init:
         condition: service_completed_successfully
@@ -181,14 +170,7 @@ services:
       - rockbot-shared:/rockbot/shared
 
   blazor:
-    # Built from sibling ../rockbot checkout — the published
-    # rockylhotka/rockbot-blazor:latest image (2026-04-02) predates commit
-    # 9eab9d5 (2026-04-13) that scoped message-bus topics by agent name, so it
-    # still publishes to plain `user.message` instead of `user.message.RockBot`
-    # and the rockbot-agent container never picks the message up.
-    build:
-      context: ../rockbot
-      dockerfile: src/RockBot.UserProxy.Blazor/Dockerfile
+    image: rockylhotka/rockbot-blazor:0.19.0
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -203,9 +185,7 @@ services:
       RabbitMq__Password: foragent
       RabbitMq__VirtualHost: /
       # Target the rockbot agent's message topics — rockbot subscribes to
-      # user.message.{agentName}. Without this, blazor publishes to plain
-      # user.message and nobody picks it up. The blazor image reads Agent:Name
-      # (not UserProxy:AgentName) in its Program.cs.
+      # user.message.{agentName}. The blazor image reads Agent:Name.
       Agent__Name: RockBot
 
 volumes:

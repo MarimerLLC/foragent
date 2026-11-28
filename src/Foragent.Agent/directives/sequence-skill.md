@@ -1,12 +1,12 @@
 # Sequence-skill detection pass
 
-Goal: find repeated tool-call patterns across successful `browser-task`
+Goal: find repeated tool-call patterns across successful `browser_task`
 runs and propose a named, reusable skill so future planners can
 retrieve the pattern directly instead of rediscovering it.
 
 ## Inputs
 
-The tool-call log for recent `browser-task` runs, grouped by primary
+The tool-call log for recent `browser_task` runs, grouped by primary
 host. Each entry includes:
 - The intent text.
 - Ordered tool-call names (arguments omitted for privacy — you see

@@ -1,9 +1,8 @@
-using System.Text.Json;
+using Foragent.Capabilities;
 using Foragent.Capabilities.BrowserTask;
 using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
-using RockBot.A2A;
 using RockBot.Host;
 using Xunit;
 
@@ -11,106 +10,80 @@ namespace Foragent.Agent.Tests.BrowserTask;
 
 public class BrowserTaskCapabilityTests
 {
+    // ── Input validation (BrowserTaskInput.Create) ──────────────────────────
+
     [Fact]
-    public async Task RejectsInput_WhenAllowlistMissing()
+    public void Create_RejectsMissingAllowlist()
     {
-        var (capability, _, _) = Build(ScriptedChatClient.Text("unused"));
-        var (ctx, _) = TestContext.Build();
-
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"do stuff"}"""),
-            ctx);
-
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        Assert.Contains("allowedHosts", TestContext.TextOf(result));
+        var (input, error) = BrowserTaskInput.Create("do stuff", allowedHosts: null);
+        Assert.Null(input);
+        Assert.Contains("allowedHosts", error);
     }
 
     [Fact]
-    public async Task RejectsInput_WhenIntentMissing()
+    public void Create_RejectsEmptyAllowlist()
     {
-        var (capability, _, _) = Build(ScriptedChatClient.Text("unused"));
-        var (ctx, _) = TestContext.Build();
-
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"allowedHosts":["*"]}"""),
-            ctx);
-
-        Assert.Contains("intent", TestContext.TextOf(result));
+        var (input, error) = BrowserTaskInput.Create("do stuff", allowedHosts: []);
+        Assert.Null(input);
+        Assert.Contains("allowedHosts", error);
     }
 
     [Fact]
-    public async Task DonePayload_ReturnsStructuredJson()
+    public void Create_RejectsMissingIntent()
+    {
+        var (input, error) = BrowserTaskInput.Create("  ", ["*"]);
+        Assert.Null(input);
+        Assert.Contains("intent", error);
+    }
+
+    [Fact]
+    public void Create_RejectsOffAllowlistStartingUrl()
+    {
+        var (input, error) = BrowserTaskInput.Create("go", ["bsky.app"], url: "https://other.example/");
+        Assert.Null(input);
+        Assert.Contains("not in the allowlist", error);
+    }
+
+    [Fact]
+    public void Create_RejectsNonHttpStartingUrl()
+    {
+        var (input, error) = BrowserTaskInput.Create("go", ["*"], url: "file:///etc/passwd");
+        Assert.Null(input);
+        Assert.Contains("absolute http(s) URL", error);
+    }
+
+    [Theory]
+    [InlineData(null, null, BrowserTaskInput.DefaultMaxSteps, BrowserTaskInput.DefaultMaxSeconds)]
+    [InlineData(0, 0, 1, 1)]
+    [InlineData(10_000, 10_000, BrowserTaskInput.CeilingMaxSteps, BrowserTaskInput.CeilingMaxSeconds)]
+    [InlineData(5, 30, 5, 30)]
+    public void Create_ClampsBudgets(int? steps, int? seconds, int expectedSteps, int expectedSeconds)
+    {
+        var (input, error) = BrowserTaskInput.Create("go", ["*"], maxSteps: steps, maxSeconds: seconds);
+        Assert.Null(error);
+        Assert.Equal(expectedSteps, input!.MaxSteps);
+        Assert.Equal(expectedSeconds, input.MaxSeconds);
+    }
+
+    // ── Planner runs ────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task DonePayload_ReturnsStructuredResult()
     {
         var (capability, page, _) = Build(
             ScriptedChatClient.ToolCall("snapshot"),
             ScriptedChatClient.ToolCall("done", new { summary = "found the title", result = "Example Domain" }),
             ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
 
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"read the page title","url":"https://example.com/","allowedHosts":["example.com"]}"""),
-            ctx);
+        var outcome = await RunAsync(capability, "read the page title", ["example.com"], url: "https://example.com/");
 
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        var text = TestContext.TextOf(result);
-        using var doc = JsonDocument.Parse(text);
-        Assert.Equal("done", doc.RootElement.GetProperty("status").GetString());
-        Assert.Equal("found the title", doc.RootElement.GetProperty("summary").GetString());
-        Assert.Equal("Example Domain", doc.RootElement.GetProperty("result").GetString());
-        Assert.Equal(1, doc.RootElement.GetProperty("steps").GetInt32());
+        Assert.False(outcome.IsError);
+        var result = outcome.Value!;
+        Assert.Equal("done", result.Status);
+        Assert.Equal("found the title", result.Summary);
+        Assert.Equal("Example Domain", result.Result);
+        Assert.Equal(1, result.Steps);
         Assert.Contains("snapshot", page.Actions);
-    }
-
-    [Fact]
-    public async Task AcceptsStructuredInput_OnDataPart()
-    {
-        // Simulates the shape RockBot's invoke_agent produces when the caller
-        // fills its 'data' parameter: a text part with human prose plus a
-        // DataPart with the structured JSON. The data part wins over any
-        // JSON embedded in text.
-        var (capability, page, _) = Build(
-            ScriptedChatClient.ToolCall("snapshot"),
-            ScriptedChatClient.ToolCall("done", new { summary = "picked up from DataPart" }),
-            ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
-
-        var result = await capability.ExecuteAsync(
-            TestContext.RequestWithData(
-                "browser-task",
-                dataJson: """{"intent":"read the page title","url":"https://example.com/","allowedHosts":["example.com"]}""",
-                text: "Please read the page title for me."),
-            ctx);
-
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("done", doc.RootElement.GetProperty("status").GetString());
-        Assert.Contains("snapshot", page.Actions);
-    }
-
-    [Fact]
-    public async Task DataPart_UsesProseTextAsIntentFallback()
-    {
-        // If the DataPart doesn't carry 'intent' but the text part is prose,
-        // the text fills in for intent. Lets callers keep 'intent' in the
-        // data payload without duplicating it in the message.
-        var (capability, _, _) = Build(
-            ScriptedChatClient.ToolCall("done", new { summary = "ok" }),
-            ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
-
-        var result = await capability.ExecuteAsync(
-            TestContext.RequestWithData(
-                "browser-task",
-                dataJson: """{"allowedHosts":["example.com"],"url":"https://example.com/"}""",
-                text: "Find the title of the page."),
-            ctx);
-
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("done", doc.RootElement.GetProperty("status").GetString());
     }
 
     [Fact]
@@ -119,16 +92,11 @@ public class BrowserTaskCapabilityTests
         var (capability, _, _) = Build(
             ScriptedChatClient.ToolCall("fail", new { reason = "unreachable" }),
             ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
 
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"try something","allowedHosts":["*"]}"""),
-            ctx);
+        var outcome = await RunAsync(capability, "try something", ["*"]);
 
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("failed", doc.RootElement.GetProperty("status").GetString());
-        Assert.Equal("unreachable", doc.RootElement.GetProperty("summary").GetString());
+        Assert.Equal("failed", outcome.Value!.Status);
+        Assert.Equal("unreachable", outcome.Value.Summary);
     }
 
     [Fact]
@@ -145,29 +113,10 @@ public class BrowserTaskCapabilityTests
         responses.Add(ScriptedChatClient.Text("giving up"));
 
         var (capability, _, _) = Build([.. responses]);
-        var (ctx, _) = TestContext.Build();
 
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"spin forever","allowedHosts":["*"],"maxSteps":2}"""),
-            ctx);
+        var outcome = await RunAsync(capability, "spin forever", ["*"], maxSteps: 2);
 
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("incomplete", doc.RootElement.GetProperty("status").GetString());
-    }
-
-    [Fact]
-    public async Task OffAllowlistStartingUrl_IsRejected()
-    {
-        var (capability, _, _) = Build(ScriptedChatClient.Text("unused"));
-        var (ctx, _) = TestContext.Build();
-
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"go","url":"https://other.example/","allowedHosts":["bsky.app"]}"""),
-            ctx);
-
-        Assert.Contains("not in the allowlist", TestContext.TextOf(result));
+        Assert.Equal("incomplete", outcome.Value!.Status);
     }
 
     [Fact]
@@ -177,17 +126,147 @@ public class BrowserTaskCapabilityTests
             ScriptedChatClient.ToolCall("navigate", new { url = "https://evil.example/phish" }),
             ScriptedChatClient.ToolCall("done", new { summary = "model gave up" }),
             ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
 
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"try","allowedHosts":["bsky.app"]}"""),
-            ctx);
+        var outcome = await RunAsync(capability, "try", ["bsky.app"]);
 
-        using var doc = JsonDocument.Parse(TestContext.TextOf(result));
-        Assert.Equal("done", doc.RootElement.GetProperty("status").GetString());
+        Assert.Equal("done", outcome.Value!.Status);
         // Fake page.NavigateAsync never ran because the tool rejected first.
         Assert.DoesNotContain(page.Actions, a => a.StartsWith("navigate:"));
+    }
+
+    [Fact]
+    public async Task UnknownCredential_IsAnError_BeforeAnyBrowsing()
+    {
+        var (capability, page, factory) = Build(ScriptedChatClient.Text("unused"));
+
+        var outcome = await RunAsync(capability, "log in", ["bsky.app"], credentialId: "nope");
+
+        Assert.True(outcome.IsError);
+        Assert.Contains("'nope' is not configured", outcome.Error);
+        Assert.Empty(page.Actions);
+        Assert.Equal(0, factory.SessionsCreated);
+    }
+
+    [Fact]
+    public async Task Progress_IsReportedPerStep_WithoutTypedText()
+    {
+        const string secret = "hunter2-super-secret";
+        var (capability, _, _) = Build(
+            ScriptedChatClient.ToolCall("snapshot"),
+            ScriptedChatClient.ToolCall("type", new { @ref = "e1", text = secret }),
+            ScriptedChatClient.ToolCall("click", new { @ref = "e2" }),
+            ScriptedChatClient.ToolCall("done", new { summary = "ok" }),
+            ScriptedChatClient.Text("stopping"));
+        var progress = new ProgressCapture();
+
+        await RunAsync(capability, "fill the box", ["example.com"], url: "https://example.com/", interaction: progress);
+
+        Assert.Equal(["Step 1: snapshot example.com", "Step 2: type into e1", "Step 3: click e2"], progress.Messages);
+        Assert.Equal([1d, 2d, 3d], progress.Reports.Select(r => r.Progress!.Value));
+        Assert.All(progress.Reports, r => Assert.Equal(BrowserTaskInput.DefaultMaxSteps, r.Total));
+        Assert.DoesNotContain(progress.Messages, m => m.Contains(secret, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Cancellation_Propagates()
+    {
+        var (capability, _, _) = Build(ScriptedChatClient.ToolCall("snapshot"), ScriptedChatClient.Text("stopping"));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => RunAsync(capability, "anything", ["*"], ct: cts.Token));
+    }
+
+    // ── Learning substrate ──────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Priming_InjectsRetrievedSkillIntoUserPrompt()
+    {
+        var skills = new FakeSkillStore();
+        await skills.SaveAsync(new Skill(
+            Name: "sites/example-com/login",
+            Summary: "Use the app password, not the account password.",
+            Content: "Click 'Sign in', enter handle, then password.",
+            CreatedAt: DateTimeOffset.UtcNow,
+            UpdatedAt: null,
+            LastUsedAt: null,
+            SeeAlso: []));
+
+        var (capability, _, _, scripted, _, _) = BuildFull(
+            skills,
+            new FakeLongTermMemory(),
+            ScriptedChatClient.ToolCall("done", new { summary = "primed" }),
+            ScriptedChatClient.Text("stopping"));
+
+        await RunAsync(capability, "sign in somewhere", ["example.com"]);
+
+        var userMessage = scripted.FirstMessages.Single(m => m.Role == ChatRole.User).Text ?? string.Empty;
+        Assert.Contains("Known site knowledge", userMessage);
+        Assert.Contains("sites/example-com/login", userMessage);
+        Assert.Contains("app password", userMessage);
+    }
+
+    [Fact]
+    public async Task LearnedSkill_IsWrittenOnSuccess_WhenMultipleNavigations()
+    {
+        var skills = new FakeSkillStore();
+
+        // Two turns of tool calls drive two navigations, then done() triggers
+        // the learned-skill synthesis turn. That synthesis call is the 5th
+        // scripted response (summary on line 1, content after a blank line).
+        var (capability, _, _, _, _, _) = BuildFull(
+            skills,
+            new FakeLongTermMemory(),
+            ScriptedChatClient.ToolCall("navigate", new { url = "https://example.com/page1" }),
+            ScriptedChatClient.ToolCall("navigate", new { url = "https://example.com/page2" }),
+            ScriptedChatClient.ToolCall("done", new { summary = "clicked through two pages" }),
+            ScriptedChatClient.Text("stopping"),
+            // Synthesis turn — separate GetResponseAsync invocation, no tools.
+            ScriptedChatClient.Text("Navigate home then click the details link.\n\n## Flow\n1. open /page1\n2. click through to /page2"));
+
+        var outcome = await RunAsync(capability, "follow the page chain", ["example.com"]);
+
+        Assert.Equal("done", outcome.Value!.Status);
+        var learned = skills.Saved.Keys.SingleOrDefault(k => k.StartsWith("sites/example-com/learned/"));
+        Assert.NotNull(learned);
+        var skill = skills.Saved[learned!];
+        Assert.Equal("Navigate home then click the details link.", skill.Summary);
+        Assert.Contains("Flow", skill.Content);
+        Assert.Contains("page1", skill.Content);
+    }
+
+    [Fact]
+    public async Task LearnedSkill_IsNotWritten_OnSingleNavigationTask()
+    {
+        var skills = new FakeSkillStore();
+
+        var (capability, _, _, _, _, _) = BuildFull(
+            skills,
+            new FakeLongTermMemory(),
+            ScriptedChatClient.ToolCall("done", new { summary = "read it", result = "ok" }),
+            ScriptedChatClient.Text("stopping"));
+
+        await RunAsync(capability, "read one page", ["example.com"], url: "https://example.com/");
+
+        Assert.DoesNotContain(skills.Saved.Keys, k => k.StartsWith("sites/example-com/learned/"));
+    }
+
+    // ── Helpers ─────────────────────────────────────────────────────────────
+
+    internal static Task<CapabilityOutcome<BrowserTaskResult>> RunAsync(
+        BrowserTaskCapability capability,
+        string intent,
+        string[] allowedHosts,
+        string? url = null,
+        string? credentialId = null,
+        int? maxSteps = null,
+        ITaskInteraction? interaction = null,
+        CancellationToken ct = default)
+    {
+        var (input, error) = BrowserTaskInput.Create(intent, allowedHosts, url, credentialId, maxSteps);
+        Assert.Null(error);
+        return capability.ExecuteAsync(input!, interaction ?? NullTaskInteraction.Instance, ct);
     }
 
     private static (BrowserTaskCapability Capability, FakeBrowserAgentPage Page, FakeAgentBrowserSessionFactory Factory) Build(
@@ -231,92 +310,6 @@ public class BrowserTaskCapabilityTests
             NullLogger<BrowserTaskCapability>.Instance);
 
         return (capability, page, factory, scripted, skillStore, memory);
-    }
-
-    // ── Step 7: learning-substrate tests ────────────────────────────────────
-
-    [Fact]
-    public async Task Priming_InjectsRetrievedSkillIntoUserPrompt()
-    {
-        var skills = new FakeSkillStore();
-        await skills.SaveAsync(new Skill(
-            Name: "sites/example-com/login",
-            Summary: "Use the app password, not the account password.",
-            Content: "Click 'Sign in', enter handle, then password.",
-            CreatedAt: DateTimeOffset.UtcNow,
-            UpdatedAt: null,
-            LastUsedAt: null,
-            SeeAlso: []));
-
-        var (capability, _, _, scripted, _, _) = BuildFull(
-            skills,
-            new FakeLongTermMemory(),
-            ScriptedChatClient.ToolCall("done", new { summary = "primed" }),
-            ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
-
-        await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"sign in somewhere","allowedHosts":["example.com"]}"""),
-            ctx);
-
-        var userMessage = scripted.FirstMessages.Single(m => m.Role == ChatRole.User).Text ?? string.Empty;
-        Assert.Contains("Known site knowledge", userMessage);
-        Assert.Contains("sites/example-com/login", userMessage);
-        Assert.Contains("app password", userMessage);
-    }
-
-    [Fact]
-    public async Task LearnedSkill_IsWrittenOnSuccess_WhenMultipleNavigations()
-    {
-        var skills = new FakeSkillStore();
-
-        // Two turns of tool calls drive two navigations, then done() triggers
-        // the learned-skill synthesis turn. That synthesis call is the 4th
-        // scripted response (summary on line 1, content after a blank line).
-        var (capability, _, _, _, _, _) = BuildFull(
-            skills,
-            new FakeLongTermMemory(),
-            ScriptedChatClient.ToolCall("navigate", new { url = "https://example.com/page1" }),
-            ScriptedChatClient.ToolCall("navigate", new { url = "https://example.com/page2" }),
-            ScriptedChatClient.ToolCall("done", new { summary = "clicked through two pages" }),
-            ScriptedChatClient.Text("stopping"),
-            // Synthesis turn — separate GetResponseAsync invocation, no tools.
-            ScriptedChatClient.Text("Navigate home then click the details link.\n\n## Flow\n1. open /page1\n2. click through to /page2"));
-        var (ctx, _) = TestContext.Build();
-
-        var result = await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"follow the page chain","allowedHosts":["example.com"]}"""),
-            ctx);
-
-        Assert.Equal(AgentTaskState.Completed, result.State);
-        var learned = skills.Saved.Keys.SingleOrDefault(k => k.StartsWith("sites/example-com/learned/"));
-        Assert.NotNull(learned);
-        var skill = skills.Saved[learned!];
-        Assert.Equal("Navigate home then click the details link.", skill.Summary);
-        Assert.Contains("Flow", skill.Content);
-        Assert.Contains("page1", skill.Content);
-    }
-
-    [Fact]
-    public async Task LearnedSkill_IsNotWritten_OnSingleNavigationTask()
-    {
-        var skills = new FakeSkillStore();
-
-        var (capability, _, _, _, _, _) = BuildFull(
-            skills,
-            new FakeLongTermMemory(),
-            ScriptedChatClient.ToolCall("done", new { summary = "read it", result = "ok" }),
-            ScriptedChatClient.Text("stopping"));
-        var (ctx, _) = TestContext.Build();
-
-        await capability.ExecuteAsync(
-            TestContext.Request("browser-task",
-                """{"intent":"read one page","url":"https://example.com/","allowedHosts":["example.com"]}"""),
-            ctx);
-
-        Assert.DoesNotContain(skills.Saved.Keys, k => k.StartsWith("sites/example-com/learned/"));
     }
 
     private sealed class StubCredentialBroker : ICredentialBroker

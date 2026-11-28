@@ -1,4 +1,6 @@
 using Foragent.Credentials;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Xunit;
 
@@ -103,6 +105,38 @@ public class InMemoryCredentialBrokerTests
             new Dictionary<string, ReadOnlyMemory<byte>> { ["der"] = bytes });
 
         Assert.True(cred.Require("der").Span.SequenceEqual(bytes));
+    }
+
+    [Fact]
+    public async Task AddForagentCredentials_BindsTheDocumentedConfigShape()
+    {
+        // Credentials:{id}:Kind / Credentials:{id}:Values:{field} — the shape
+        // user-secrets and env vars (Credentials__{id}__Kind) produce.
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Credentials:rockbot/social/bluesky-rocky:Kind"] = "username-password",
+                ["Credentials:rockbot/social/bluesky-rocky:Values:identifier"] = "rocky.bsky.social",
+                ["Credentials:rockbot/social/bluesky-rocky:Values:password"] = "app-pass-xyz",
+                ["Credentials:flat-id:Kind"] = "api-token",
+                ["Credentials:flat-id:Values:token"] = "tok",
+            })
+            .Build();
+        using var services = new ServiceCollection()
+            .AddForagentCredentials(config)
+            .BuildServiceProvider();
+
+        var broker = services.GetRequiredService<ICredentialBroker>();
+        var cred = await broker.ResolveAsync("rockbot/social/bluesky-rocky");
+        Assert.Equal("username-password", cred.Kind);
+        Assert.Equal("app-pass-xyz", cred.RequireText("password"));
+
+        var catalog = services.GetRequiredService<ICredentialCatalog>();
+        Assert.Same(broker, catalog);
+        var list = await catalog.ListAsync();
+        Assert.Equal(
+            [new CredentialDescriptor("flat-id", "api-token"), new CredentialDescriptor("rockbot/social/bluesky-rocky", "username-password")],
+            list);
     }
 
     private static IOptionsMonitor<T> Monitor<T>(IOptions<T> options) where T : class =>

@@ -1,118 +1,29 @@
 using Foragent.Browser;
+using Foragent.Capabilities;
 using Microsoft.Extensions.AI;
-using Microsoft.Extensions.DependencyInjection;
-using RockBot.A2A;
 using RockBot.Host;
-using RockBot.Messaging;
 
 namespace Foragent.Agent.Tests;
 
 /// <summary>
-/// Shared test doubles and helpers for capability / dispatcher unit tests.
+/// Records everything a capability reports through <see cref="ITaskInteraction"/>.
 /// </summary>
-internal static class TestContext
+internal sealed class ProgressCapture : ITaskInteraction
 {
-    public static AgentTaskRequest Request(string skill, string text)
+    public List<(string Message, double? Progress, double? Total)> Reports { get; } = [];
+
+    public IEnumerable<string> Messages => Reports.Select(r => r.Message);
+
+    public Task ReportProgressAsync(
+        string message,
+        double? progress = null,
+        double? total = null,
+        CancellationToken cancellationToken = default)
     {
-        return new AgentTaskRequest
-        {
-            TaskId = Guid.NewGuid().ToString(),
-            ContextId = "ctx",
-            Skill = skill,
-            Message = new AgentMessage
-            {
-                Role = "user",
-                Parts = [new AgentMessagePart { Kind = "text", Text = text }]
-            }
-        };
+        lock (Reports)
+            Reports.Add((message, progress, total));
+        return Task.CompletedTask;
     }
-
-    /// <summary>
-    /// Builds a request that carries a structured payload on an A2A DataPart
-    /// (<c>Kind = "data"</c>), matching what RockBot's <c>invoke_agent</c> tool
-    /// produces when the caller populates its <c>data</c> parameter. An
-    /// optional prose text part can be supplied for the human-readable
-    /// message; omit for pure data-only requests.
-    /// </summary>
-    public static AgentTaskRequest RequestWithData(
-        string skill,
-        string dataJson,
-        string? text = null)
-    {
-        var parts = new List<AgentMessagePart>();
-        if (text is not null)
-            parts.Add(new AgentMessagePart { Kind = "text", Text = text });
-        parts.Add(new AgentMessagePart { Kind = "data", Data = dataJson, MimeType = "application/json" });
-        return new AgentTaskRequest
-        {
-            TaskId = Guid.NewGuid().ToString(),
-            ContextId = "ctx",
-            Skill = skill,
-            Message = new AgentMessage
-            {
-                Role = "user",
-                Parts = parts
-            }
-        };
-    }
-
-    public static AgentTaskRequest RequestWithMetadata(
-        string skill,
-        string? text = null,
-        IReadOnlyDictionary<string, string>? messageMetadata = null,
-        IReadOnlyDictionary<string, string>? requestMetadata = null)
-    {
-        var parts = text is null
-            ? Array.Empty<AgentMessagePart>()
-            : [new AgentMessagePart { Kind = "text", Text = text }];
-        return new AgentTaskRequest
-        {
-            TaskId = Guid.NewGuid().ToString(),
-            ContextId = "ctx",
-            Skill = skill,
-            Metadata = requestMetadata,
-            Message = new AgentMessage
-            {
-                Role = "user",
-                Parts = parts,
-                Metadata = messageMetadata
-            }
-        };
-    }
-
-    public static (AgentTaskContext Context, StatusCapture Capture) Build()
-    {
-        var capture = new StatusCapture();
-        var envelope = MessageEnvelope.Create(
-            messageType: typeof(AgentTaskRequest).FullName!,
-            body: ReadOnlyMemory<byte>.Empty,
-            source: "test");
-        var messageContext = new MessageHandlerContext
-        {
-            Envelope = envelope,
-            Agent = new AgentIdentity("Foragent"),
-            Services = new ServiceCollection().BuildServiceProvider(),
-            CancellationToken = CancellationToken.None
-        };
-        var context = new AgentTaskContext
-        {
-            MessageContext = messageContext,
-            PublishStatus = (update, _) =>
-            {
-                capture.Statuses.Add(update);
-                return Task.CompletedTask;
-            }
-        };
-        return (context, capture);
-    }
-
-    public static string TextOf(AgentTaskResult result) =>
-        result.Message?.Parts.FirstOrDefault(p => p.Kind == "text")?.Text ?? string.Empty;
-}
-
-internal sealed class StatusCapture
-{
-    public List<AgentTaskStatusUpdate> Statuses { get; } = [];
 }
 
 internal sealed class StubBrowserSessionFactory : IBrowserSessionFactory

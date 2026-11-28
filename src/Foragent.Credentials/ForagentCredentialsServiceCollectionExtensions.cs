@@ -17,10 +17,19 @@ public static class ForagentCredentialsServiceCollectionExtensions
         IConfiguration configuration,
         string sectionName = "Credentials")
     {
+        // The section's children ARE the credentials (Credentials:{id}:Kind,
+        // Credentials:{id}:Values:{field}), so bind them into the dictionary,
+        // not onto the options object — binding the options would expect
+        // Credentials:Credentials:{id} and silently find nothing.
+        var section = configuration.GetSection(sectionName);
         services.AddOptions<InMemoryCredentialBrokerOptions>()
-            .Bind(configuration.GetSection(sectionName));
+            .Configure(opts => section.Bind(opts.Credentials));
+        services.AddSingleton<Microsoft.Extensions.Options.IOptionsChangeTokenSource<InMemoryCredentialBrokerOptions>>(
+            new Microsoft.Extensions.Options.ConfigurationChangeTokenSource<InMemoryCredentialBrokerOptions>(section));
 
-        services.AddSingleton<ICredentialBroker, InMemoryCredentialBroker>();
+        services.AddSingleton<InMemoryCredentialBroker>();
+        services.AddSingleton<ICredentialBroker>(sp => sp.GetRequiredService<InMemoryCredentialBroker>());
+        services.AddSingleton<ICredentialCatalog>(sp => sp.GetRequiredService<InMemoryCredentialBroker>());
         return services;
     }
 }

@@ -1,6 +1,6 @@
 # Memory-mining pass
 
-Goal: promote durable observations from recent `browser-task` runs
+Goal: promote durable observations from recent `browser_task` runs
 into `ILongTermMemory` so they prime future planning without growing
 the skill store.
 
@@ -32,7 +32,7 @@ how-to-do-X shape. Examples of good memory entries:
 
 ## Inputs
 
-Recent tool-call logs and browser-task results, plus the existing
+Recent tool-call logs and browser_task results, plus the existing
 memory entries (so you don't duplicate).
 
 ## What to look for

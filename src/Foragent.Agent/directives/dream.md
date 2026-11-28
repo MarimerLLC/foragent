@@ -7,8 +7,8 @@ knowledge without any user-facing interaction.
 
 ## What Foragent does
 
-Foragent exposes one generalist capability (`browser-task`) and two
-specialists. Every `browser-task` invocation runs an LLM-in-the-loop
+Foragent exposes one generalist capability (`browser_task`) and two
+specialists. Every `browser_task` invocation runs an LLM-in-the-loop
 planner over a small tool surface (`snapshot`, `click`, `type`,
 `navigate`, `wait_for`, `done`, `fail`) against a real Chromium browser
 in an isolated context. Each successful run writes a **learned skill**

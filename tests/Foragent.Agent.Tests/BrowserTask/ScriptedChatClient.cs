@@ -44,6 +44,8 @@ internal sealed class ScriptedChatClient : IChatClient
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        // A real model client fails a call on a cancelled token; so does this one.
+        cancellationToken.ThrowIfCancellationRequested();
         var captured = messages.ToArray();
         Turns++;
         LastMessages = captured;
