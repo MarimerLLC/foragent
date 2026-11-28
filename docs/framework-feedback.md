@@ -903,6 +903,15 @@ with a human wait.
   time) while it waits. A per-tool "this call is waiting on a human, stop
   the clock" concept would be useful in `RockBotFunctionInvokingChatClient`
   if RockBot's own agent ever asks mid-loop.
+- **MCP SDK: the injected `IProgress` is fire-and-forget.** The SDK's
+  `TokenProgress.Report` calls `NotifyProgressAsync` without awaiting it,
+  so on a fast plain call the last notifications can be written after the
+  result and dropped (seen on CI: a one-step `browser_task` delivered no
+  progress at all). Foragent now sends plain-call progress itself with an
+  awaited `NotifyProgressAsync` on the request's server, which keeps it
+  ahead of the result; task mode still uses the SDK's sink. Worth raising
+  upstream: an awaitable progress API on `RequestContext`, or a flush
+  before the response is written.
 - **DI scope of a run that outlives its request.** In stateless HTTP the
   tool's service scope ends with the request. The Tasks extension creates
   its own execution scope for a task run; Foragent's parked run does the

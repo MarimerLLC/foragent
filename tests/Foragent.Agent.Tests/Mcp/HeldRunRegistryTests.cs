@@ -9,7 +9,7 @@ namespace Foragent.Agent.Tests.Mcp;
 /// <summary>Ownership and eviction of parked runs.</summary>
 public class HeldRunRegistryTests
 {
-    private static readonly IProgress<ProgressNotificationValue> NoProgress = new Progress<ProgressNotificationValue>();
+    private static readonly ProgressSender NoProgress = (_, _) => Task.CompletedTask;
 
     [Fact]
     public async Task OneRequestAtATime_AndOnlyTheOwnerDetaches()

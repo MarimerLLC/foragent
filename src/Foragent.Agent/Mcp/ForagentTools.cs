@@ -169,7 +169,8 @@ internal sealed class ForagentTools(
             "learn_form_schema for {CallerId}: url={Url} allowedHosts={AllowedHosts} credential={CredentialId}",
             caller.CallerId, LogSafe.Url(input.Url), input.Allowlist.Patterns, input.CredentialId ?? "(none)");
 
-        var outcome = await learnFormSchema.ExecuteAsync(input, new McpTaskInteraction(progress), cancellationToken);
+        var outcome = await learnFormSchema.ExecuteAsync(
+            input, new McpTaskInteraction(ProgressFor(request, progress)), cancellationToken);
         return ToResult(outcome);
     }
 
@@ -269,14 +270,14 @@ internal sealed class ForagentTools(
             return await run(services, McpTaskInteraction.ForTask(progress, request.Server, canElicit, logger), cancellationToken);
 
         if (!canElicit || !request.Server.IsMrtrSupported)
-            return await run(services, new McpTaskInteraction(progress), cancellationToken);
+            return await run(services, new McpTaskInteraction(ProgressFor(request, progress)), cancellationToken);
 
         var argsHash = HeldRunToken.ArgumentHash(tool, request.Params?.Arguments);
         HeldRun held;
         object owner;
         if (request.Params?.RequestState is not { } state)
         {
-            (held, owner) = heldRuns.Start(caller.TenantId, argsHash, progress, async (h, ct) =>
+            (held, owner) = heldRuns.Start(caller.TenantId, argsHash, ProgressFor(request, progress), async (h, ct) =>
             {
                 // The request's scope ends with the request; the run gets its own.
                 await using var scope = scopeFactory.CreateAsyncScope();
@@ -294,7 +295,7 @@ internal sealed class ForagentTools(
             }
             // One request at a time: a duplicate retry must not steal the
             // run's next question or cancel it on the owner's behalf.
-            if (found.TryAttach(progress) is not { } attached)
+            if (found.TryAttach(ProgressFor(request, progress)) is not { } attached)
             {
                 logger.LogInformation("{Tool}: a second request for a run that already has one waiting; refused", tool);
                 return Error(HeldRunBusyError);
@@ -306,6 +307,14 @@ internal sealed class ForagentTools(
 
         return await AwaitNextEventAsync(held, owner, cancellationToken);
     }
+
+    /// <summary>
+    /// Progress for this call: awaited notifications on a plain call, so they
+    /// reach the client before the result; the SDK's sink in task mode.
+    /// </summary>
+    private static ProgressSender ProgressFor(
+        RequestContext<CallToolRequestParams> request, IProgress<ProgressNotificationValue> progress) =>
+        McpCallMode.IsTask(request) ? McpTaskInteraction.FromProgress(progress) : McpTaskInteraction.ProgressFor(request);
 
     /// <summary>The answer for a retry while another request for the same run is still waiting.</summary>
     public const string HeldRunBusyError =

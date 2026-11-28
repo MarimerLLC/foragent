@@ -59,7 +59,7 @@ internal sealed class HeldRunRegistry : IDisposable
     public (HeldRun Run, object Owner) Start(
         string tenantId,
         string argsHash,
-        IProgress<ProgressNotificationValue> progress,
+        ProgressSender progress,
         Func<HeldRun, CancellationToken, Task<CallToolResult>> body)
     {
         Prune();
@@ -139,14 +139,14 @@ internal sealed record Completed(CallToolResult Result) : RunEvent;
 /// One parked run: its events, the question it is waiting on, its own
 /// cancellation, and a progress sink that follows the attached request.
 /// </summary>
-internal sealed class HeldRun : IProgress<ProgressNotificationValue>
+internal sealed class HeldRun
 {
     private readonly CancellationTokenSource _cts = new();
     private readonly Channel<RunEvent> _events = Channel.CreateUnbounded<RunEvent>();
     private readonly Lock _gate = new();
     private Pending? _pending;
     private int _round;
-    private IProgress<ProgressNotificationValue>? _sink;
+    private ProgressSender? _sink;
     private object? _owner;
 
     public HeldRun(string runId, string tenantId, string argsHash)
@@ -225,7 +225,7 @@ internal sealed class HeldRun : IProgress<ProgressNotificationValue>
     /// request is already attached: one request at a time reads the run's
     /// events, and only the owner may detach or cancel it.
     /// </summary>
-    public object? TryAttach(IProgress<ProgressNotificationValue> sink)
+    public object? TryAttach(ProgressSender sink)
     {
         lock (_gate)
         {
@@ -274,12 +274,12 @@ internal sealed class HeldRun : IProgress<ProgressNotificationValue>
     internal void Complete(CallToolResult result) => _events.Writer.TryWrite(new Completed(result));
 
     /// <summary>Progress goes to the attached request, and nowhere between rounds.</summary>
-    public void Report(ProgressNotificationValue value)
+    public Task SendProgressAsync(ProgressNotificationValue value, CancellationToken cancellationToken)
     {
-        IProgress<ProgressNotificationValue>? sink;
+        ProgressSender? sink;
         lock (_gate)
             sink = _sink;
-        sink?.Report(value);
+        return sink?.Invoke(value, cancellationToken) ?? Task.CompletedTask;
     }
 
     private sealed class Pending(int round)

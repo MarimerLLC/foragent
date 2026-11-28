@@ -1,17 +1,18 @@
 using Foragent.Capabilities;
 using Foragent.Capabilities.Confirmation;
 using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace Foragent.Agent.Mcp;
 
+/// <summary>Sends one progress notification; awaited, so notifications stay ahead of the result.</summary>
+internal delegate Task ProgressSender(ProgressNotificationValue value, CancellationToken cancellationToken);
+
 /// <summary>
 /// Adapts <see cref="ITaskInteraction"/> to MCP: progress notifications, and
 /// confirmation through whichever channel the call has (see
-/// <see cref="McpCallMode"/>). The SDK binds the tool's
-/// <see cref="IProgress{T}"/> parameter to the request's <c>progressToken</c>
-/// and makes it a no-op when the caller didn't ask for progress, so
-/// reporting is always safe.
+/// <see cref="McpCallMode"/>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -23,6 +24,15 @@ namespace Foragent.Agent.Mcp;
 /// cleanly without acting.
 /// </para>
 /// <para>
+/// Progress on a plain call is sent with <c>NotifyProgressAsync</c> on the
+/// request's server and awaited (<see cref="ProgressFor"/>). The SDK's
+/// <see cref="IProgress{T}"/> sends fire-and-forget, so a fast call's last
+/// notifications could land after the result and be dropped. Task mode keeps
+/// the SDK's <see cref="IProgress{T}"/>, since its request has already ended.
+/// Sending never throws into the capability: a caller that isn't listening
+/// just doesn't hear.
+/// </para>
+/// <para>
 /// MCP requires progress values to increase with every notification. A
 /// capability that reports no counter gets 1, 2, 3…; one that repeats a
 /// counter is nudged forward. When the nudged value would pass the total,
@@ -30,23 +40,48 @@ namespace Foragent.Agent.Mcp;
 /// </para>
 /// </remarks>
 internal sealed class McpTaskInteraction(
-    IProgress<ProgressNotificationValue> sink,
+    ProgressSender send,
     Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>>? confirm = null) : ITaskInteraction
 {
     private readonly Lock _gate = new();
     private float _last;
 
+    /// <summary>Wraps the SDK's progress sink (task mode, and tests).</summary>
+    public McpTaskInteraction(IProgress<ProgressNotificationValue> sink)
+        : this(FromProgress(sink))
+    {
+    }
+
+    /// <summary>
+    /// The awaited sender for a plain call: <c>NotifyProgressAsync</c> on the
+    /// request-bound server when the client sent a progress token; otherwise
+    /// nothing to send.
+    /// </summary>
+    public static ProgressSender ProgressFor(RequestContext<CallToolRequestParams> request)
+    {
+        if (request.Params?.ProgressToken is not { } token || request.Server is not { } server)
+            return static (_, _) => Task.CompletedTask;
+        return (value, ct) => server.NotifyProgressAsync(token, value, cancellationToken: ct);
+    }
+
+    public static ProgressSender FromProgress(IProgress<ProgressNotificationValue> sink) =>
+        (value, _) =>
+        {
+            sink.Report(value);
+            return Task.CompletedTask;
+        };
+
     /// <summary>Task mode: confirmation is an <c>ElicitAsync</c> through the task store, when the client can answer one.</summary>
     public static McpTaskInteraction ForTask(
         IProgress<ProgressNotificationValue> progress, McpServer server, bool clientCanElicit, ILogger logger) =>
-        new(progress, clientCanElicit ? ElicitThrough(server, logger) : null);
+        new(FromProgress(progress), clientCanElicit ? ElicitThrough(server, logger) : null);
 
-    /// <summary>A plain MRTR call: confirmation is a question to the parked run's next request.</summary>
+    /// <summary>A plain MRTR call: progress goes to the attached request, confirmation is a question to its next one.</summary>
     public static McpTaskInteraction ForHeldRun(HeldRun run) =>
-        new(run, async (request, ct) =>
+        new(run.SendProgressAsync, async (request, ct) =>
             ConfirmationElicitation.Parse(await run.RequestInputAsync(ConfirmationElicitation.Build(request), ct)));
 
-    public Task ReportProgressAsync(
+    public async Task ReportProgressAsync(
         string message,
         double? progress = null,
         double? total = null,
@@ -64,8 +99,15 @@ internal sealed class McpTaskInteraction(
             value = new ProgressNotificationValue { Progress = next, Total = reportedTotal, Message = message };
         }
 
-        sink.Report(value);
-        return Task.CompletedTask;
+        try
+        {
+            await send(value, cancellationToken);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // A caller that isn't listening (or a stream that already closed)
+            // must never fail the capability.
+        }
     }
 
     public Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default) =>
