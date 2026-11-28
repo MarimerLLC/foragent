@@ -1,5 +1,6 @@
 using Foragent.Capabilities;
 using Foragent.Capabilities.Confirmation;
+using Foragent.Capabilities.Takeover;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -24,6 +25,13 @@ internal delegate Task ProgressSender(ProgressNotificationValue value, Cancellat
 /// cleanly without acting.
 /// </para>
 /// <para>
+/// A takeover offer (spec §5.7 item 2) is a URL-mode elicitation and travels
+/// the same two ways, but only to a client that advertises URL mode
+/// (<see cref="McpCallMode.ClientCanElicitUrl"/>). Anything else can't take
+/// over: there is no fallback to a form carrying the link, since a form
+/// answer may come from a model, and the link would land in its context.
+/// </para>
+/// <para>
 /// Progress on a plain call is sent with <c>NotifyProgressAsync</c> on the
 /// request's server and awaited (<see cref="ProgressFor"/>). The SDK's
 /// <see cref="IProgress{T}"/> sends fire-and-forget, so a fast call's last
@@ -41,7 +49,9 @@ internal delegate Task ProgressSender(ProgressNotificationValue value, Cancellat
 /// </remarks>
 internal sealed class McpTaskInteraction(
     ProgressSender send,
-    Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>>? confirm = null) : ITaskInteraction
+    Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>>? confirm = null,
+    Func<TakeoverRequest, CancellationToken, Task<TakeoverOffer>>? takeover = null,
+    Func<string, Task>? takeoverCompleted = null) : ITaskInteraction
 {
     private readonly Lock _gate = new();
     private float _last;
@@ -71,15 +81,33 @@ internal sealed class McpTaskInteraction(
             return Task.CompletedTask;
         };
 
-    /// <summary>Task mode: confirmation is an <c>ElicitAsync</c> through the task store, when the client can answer one.</summary>
+    /// <summary>
+    /// Task mode: confirmation and takeover are <c>ElicitAsync</c> calls
+    /// through the task store, when the client can answer that mode.
+    /// </summary>
     public static McpTaskInteraction ForTask(
-        IProgress<ProgressNotificationValue> progress, McpServer server, bool clientCanElicit, ILogger logger) =>
-        new(FromProgress(progress), clientCanElicit ? ElicitThrough(server, logger) : null);
+        IProgress<ProgressNotificationValue> progress, McpServer server, bool clientCanElicit, bool clientCanElicitUrl,
+        ILogger logger) =>
+        new(FromProgress(progress),
+            clientCanElicit ? ElicitThrough(server, logger) : null,
+            clientCanElicitUrl ? OfferThrough(server, logger) : null,
+            clientCanElicitUrl ? id => NotifyCompletedAsync(server, id, logger) : null);
 
-    /// <summary>A plain MRTR call: progress goes to the attached request, confirmation is a question to its next one.</summary>
-    public static McpTaskInteraction ForHeldRun(HeldRun run) =>
-        new(run.SendProgressAsync, async (request, ct) =>
-            ConfirmationElicitation.Parse(await run.RequestInputAsync(ConfirmationElicitation.Build(request), ct)));
+    /// <summary>
+    /// A plain MRTR call: progress goes to the attached request; confirmation
+    /// and takeover are questions to its next one.
+    /// </summary>
+    public static McpTaskInteraction ForHeldRun(HeldRun run, bool clientCanElicitUrl, ILogger logger) =>
+        new(run.SendProgressAsync,
+            async (request, ct) => ConfirmationElicitation.Parse(
+                await run.RequestInputAsync(ConfirmationElicitation.DecisionKey, ConfirmationElicitation.Build(request), ct)),
+            clientCanElicitUrl
+                ? async (request, ct) => TakeoverElicitation.Parse(
+                    await run.RequestInputAsync(TakeoverElicitation.InputKey, TakeoverElicitation.Build(request), ct))
+                : null,
+            clientCanElicitUrl
+                ? id => run.AttachedServer is { } server ? NotifyCompletedAsync(server, id, logger) : Task.CompletedTask
+                : null);
 
     public async Task ReportProgressAsync(
         string message,
@@ -114,6 +142,53 @@ internal sealed class McpTaskInteraction(
         confirm is null ? Task.FromResult(ConfirmationOutcome.Unavailable) : confirm(request, cancellationToken);
 
     public bool CanConfirm => confirm is not null;
+
+    public bool CanTakeover => takeover is not null;
+
+    public Task<TakeoverOffer> OfferTakeoverAsync(TakeoverRequest request, CancellationToken cancellationToken = default) =>
+        takeover is null ? Task.FromResult(TakeoverOffer.Unavailable) : takeover(request, cancellationToken);
+
+    public Task TakeoverCompletedAsync(string elicitationId, CancellationToken cancellationToken = default) =>
+        takeoverCompleted is null ? Task.CompletedTask : takeoverCompleted(elicitationId);
+
+    private static Func<TakeoverRequest, CancellationToken, Task<TakeoverOffer>> OfferThrough(McpServer server, ILogger logger) =>
+        async (request, ct) =>
+        {
+            try
+            {
+#pragma warning disable MCP9005 // inside a task, ElicitAsync goes through the task store, not a session
+                var result = await server.ElicitAsync(TakeoverElicitation.Build(request), ct);
+#pragma warning restore MCP9005
+                return TakeoverElicitation.Parse(result);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or McpException && !ct.IsCancellationRequested)
+            {
+                logger.LogInformation(ex, "A takeover could not be offered through the task; treating it as unavailable");
+                return TakeoverOffer.Unavailable;
+            }
+        };
+
+    /// <summary>
+    /// Sends <c>notifications/elicitation/complete</c> on <paramref name="server"/>.
+    /// Best effort: on a stateless server it only reaches the client while a
+    /// request stream is open, and the real signal is the tool call finishing.
+    /// </summary>
+    private static async Task NotifyCompletedAsync(McpServer server, string elicitationId, ILogger logger)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await server.SendNotificationAsync(
+                NotificationMethods.ElicitationCompleteNotification,
+                new ElicitationCompleteNotificationParams { ElicitationId = elicitationId },
+                McpJsonUtilities.DefaultOptions,
+                timeout.Token);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "The elicitation-complete notification could not be sent");
+        }
+    }
 
     private static Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>> ElicitThrough(
         McpServer server, ILogger logger) =>

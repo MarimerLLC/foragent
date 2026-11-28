@@ -12,7 +12,9 @@ string); Foragent resolves it inside its own process (spec §6).
 3. `ICredentialBroker.ResolveAsync` runs inside Foragent and fetches the
    value from the secret store.
 4. The browser session uses the value directly; it is never serialized
-   or logged. An unknown id is a plain error naming only the id.
+   or logged. An unknown id is a plain error naming only the id. In
+   `browser_task` the planner types a field with `fill_credential(ref,
+   field)` by name and never sees the value (spec §6.6).
 
 ## Interfaces
 
@@ -44,7 +46,14 @@ public interface ICredentialCatalog
 ```
 Credentials:{id}:Kind              = username-password
 Credentials:{id}:Values:{field}    = value
+Credentials:{id}:Hosts             = example.com,*.example.com   (optional; or Hosts:0, Hosts:1…)
 ```
+
+`Hosts` limits where `fill_credential` may type the credential. Without
+it, the task's `allowedHosts` apply, and `fill_credential` refuses when
+those are `*`. A password (any field other than an identifier such as
+`identifier`, `username` or `email`) only goes into a `type=password`
+input.
 
 Populate it with user-secrets, never `appsettings.json`:
 
@@ -57,9 +66,33 @@ dotnet user-secrets set "Credentials:bluesky-rocky:Values:password" <app-passwor
 Through environment variables (docker-compose), `__` separates segments,
 so ids must be single-segment: `Credentials__bluesky-rocky__Kind`.
 
+## Saved sessions
+
+After a takeover completes, and when a `browser_task` with a
+`credentialId` ends `done`, the browser's cookies and storage are saved
+for the caller's tenant and that id (spec §6.5). The next call with the
+same id, from any of the three tools, starts signed in. They live in
+`IStorageStateStore`, separate from the read-only broker:
+
+```csharp
+public interface IStorageStateStore
+{
+    Task<StoredSession?> LoadAsync(string tenantId, string credentialId, CancellationToken ct = default);
+    Task SaveAsync(string tenantId, string credentialId, string storageStateJson, CancellationToken ct = default);
+    Task DeleteAsync(string tenantId, string credentialId, CancellationToken ct = default);
+}
+```
+
+Without `ForagentSessions:Path` they are kept in memory. With it
+(appsettings default `data/sessions`), each is a Data Protection-encrypted
+file named by a hash of tenant and id, with the key ring at
+`ForagentSessions:KeysPath` (default `data/keys`, unencrypted at rest on
+Linux, so protect the volume). Entries older than
+`ForagentSessions:MaxAge` (7 days) are ignored. To force a fresh login,
+delete the `data/sessions` files (or the volume).
+
 ## Planned
 
-- Kubernetes-secrets broker for production (spec §6.3, step 13).
-- `storageState` persisted as a credential-class secret after a login or
-  takeover (spec §6.5, step 12).
+- Kubernetes-secrets broker for production (spec §6.3, step 13), and a
+  Secret-backed saved-session store.
 - Per-tenant credential namespaces (spec §7.5).

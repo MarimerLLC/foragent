@@ -23,7 +23,17 @@ public static class ForagentCredentialsServiceCollectionExtensions
         // Credentials:Credentials:{id} and silently find nothing.
         var section = configuration.GetSection(sectionName);
         services.AddOptions<InMemoryCredentialBrokerOptions>()
-            .Configure(opts => section.Bind(opts.Credentials));
+            .Configure(opts =>
+            {
+                section.Bind(opts.Credentials);
+                // Hosts may be one comma-separated value ("a.com,b.com"),
+                // which the binder can't put into a list; add it by hand.
+                foreach (var (id, entry) in opts.Credentials)
+                {
+                    if (section.GetSection(id).GetSection("Hosts").Value is { Length: > 0 } hosts)
+                        entry.Hosts.Add(hosts);
+                }
+            });
         services.AddSingleton<Microsoft.Extensions.Options.IOptionsChangeTokenSource<InMemoryCredentialBrokerOptions>>(
             new Microsoft.Extensions.Options.ConfigurationChangeTokenSource<InMemoryCredentialBrokerOptions>(section));
 

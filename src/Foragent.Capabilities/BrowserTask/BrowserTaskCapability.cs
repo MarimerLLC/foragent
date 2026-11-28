@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json.Serialization;
 using Foragent.Browser;
 using Foragent.Capabilities.Confirmation;
+using Foragent.Capabilities.Takeover;
 using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -19,6 +20,9 @@ namespace Foragent.Capabilities.BrowserTask;
 /// <see cref="ISkillStore"/> + <see cref="ILongTermMemory"/> provide priming
 /// on plan, and successful tasks write a learned skill back so subsequent
 /// runs against the same site benefit from accumulated knowledge (spec §5.6).
+/// With a <c>credentialId</c>, the planner can fill the credential's fields
+/// by name (<c>fill_credential</c>), a saved session for that credential
+/// seeds the browser, and a successful run saves the session again (§6.5).
 /// </summary>
 public sealed class BrowserTaskCapability(
     IBrowserSessionFactory browserFactory,
@@ -27,7 +31,9 @@ public sealed class BrowserTaskCapability(
     BrowserTaskPriming priming,
     ISkillStore skillStore,
     ConfirmationGate confirmationGate,
+    TakeoverGate takeoverGate,
     ISessionStateStore sessionStates,
+    IStorageStateStore savedSessions,
     ILogger<BrowserTaskCapability> logger)
 {
     /// <summary>The error for a <c>sessionRef</c> that is unknown, expired or another tenant's (all read the same).</summary>
@@ -43,15 +49,18 @@ public sealed class BrowserTaskCapability(
           - type(ref, text) — fill an input by ref with the given text.
           - wait_for(ref, timeoutSeconds?) — wait for an element to be visible.
           - confirm(ref, action, summary) — ask the human to approve a click. Call it immediately before clicking anything that posts, sends, submits, deletes or publishes, after typing everything that click will send.
+          - request_takeover(reason) — hand this browser to the human for a step you can't or shouldn't do: a login wall you have no credential for, a captcha, a 2FA prompt. They do it here; when it returns, call snapshot and continue.
+          - fill_credential(ref, field) — only when the task has a credential: type one of its fields (named in the prompt) into an input without you seeing the value.
           - done(summary, result?) — call exactly once when the task is complete. After calling done, return a short final message and DO NOT emit further tool calls.
           - fail(reason) — call if the task cannot be completed. After calling fail, stop emitting tool calls.
 
         Rules:
           - Stay on the allowlisted hosts the caller provided. Off-list navigations are rejected.
           - If an element you want is not in the latest snapshot, re-snapshot rather than guessing a ref.
-          - Never enter credentials or secrets yourself — if the task needs authentication, call fail and explain.
+          - To sign in, use fill_credential(ref, field) for the login fields. Never type a password, one-time code or other secret with type(), and never put one in a tool argument. A "Log in" / "Sign in" click right after fill_credential needs no confirm.
+          - If a captcha, a 2FA or verification-code prompt, a login wall with no credential, or anything else you can't or shouldn't do yourself blocks the task, call request_takeover(reason). Never ask anyone for a password or code.
           - Before clicking anything that posts, sends, submits, deletes or publishes, call confirm(ref, action, summary) for that exact ref, then click it. Typing or navigating after confirm cancels the approval; confirm again. A consequential click without a fresh approval is refused.
-          - If confirm says the task ended (the human rejected it, or nobody could be asked), that is final: stop calling tools. Do not look for another way to do the same thing.
+          - If confirm or request_takeover says the task ended, that is final: stop calling tools. Do not look for another way to do the same thing.
           - Never create accounts, buy, purchase, pay, check out, place orders, transfer money, or change permissions or security settings. If the task needs any of these, call fail and explain.
           - Be efficient: each tool call counts toward a step budget.
           - When the task is done, call done() with a concise summary. If the caller asked for a specific value (e.g. a page title), include it as the result argument.
@@ -71,19 +80,37 @@ public sealed class BrowserTaskCapability(
                 return CapabilityOutcome<BrowserTaskResult>.Fail(UnknownSessionRefError);
         }
 
-        // credentialId is accepted by the input shape but not consumed by the
-        // planner yet. Resolve it so we fail fast (and audit-log access) if the
-        // caller references an unknown id. Step 12 uses the resolved values
-        // for session storage-state reuse.
+        // Resolved once per task, inside Foragent (spec §6.2): the values stay
+        // in this run's tool object and never reach the model, a result,
+        // progress or a log. An unknown id fails before any browsing.
+        CredentialReference? credential = null;
         if (input.CredentialId is not null)
         {
             try
             {
-                _ = await credentialBroker.ResolveAsync(input.CredentialId, ct);
+                credential = await credentialBroker.ResolveAsync(input.CredentialId, ct);
             }
             catch (CredentialNotFoundException ex)
             {
                 return CapabilityOutcome<BrowserTaskResult>.Fail($"Credential '{ex.CredentialId}' is not configured.");
+            }
+        }
+
+        // A sessionRef is newer than the saved session, so it wins; otherwise
+        // a session saved for this tenant and credential seeds the browser.
+        var savedSessionLoaded = false;
+        if (storageState is null && input.CredentialId is not null)
+        {
+            try
+            {
+                var saved = await savedSessions.LoadAsync(caller.TenantId, input.CredentialId, ct);
+                storageState = saved?.Json;
+                savedSessionLoaded = saved is not null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Could not load the saved session for credential {CredentialId}; starting signed out",
+                    input.CredentialId);
             }
         }
 
@@ -104,15 +131,17 @@ public sealed class BrowserTaskCapability(
                 await page.NavigateAsync(input.Url, linkedCts.Token);
 
             state.MaxSteps = input.MaxSteps;
-            var confirmation = new BrowserTaskConfirmation(
-                confirmationGate, session, caller, input.Confirm, budget, ct);
-            var tools = new BrowserTaskTools(page, state, input.Allowlist, interaction, confirmation, logger).BuildFunctions();
+            var context = new BrowserTaskContext(
+                confirmationGate, takeoverGate, savedSessions, session, caller, input.Confirm, budget,
+                input.CredentialId, ct);
+            var tools = new BrowserTaskTools(
+                page, state, input.Allowlist, interaction, context, credential, logger).BuildFunctions();
 
             var primingText = await priming.BuildAsync(input.Intent, input.Allowlist, linkedCts.Token);
             var messages = new List<ChatMessage>
             {
                 new(ChatRole.System, SystemPrompt),
-                new(ChatRole.User, BuildUserPrompt(input, primingText))
+                new(ChatRole.User, BuildUserPrompt(input, credential, savedSessionLoaded, primingText))
             };
 
             var options = new ChatOptions
@@ -141,8 +170,14 @@ public sealed class BrowserTaskCapability(
                     input.MaxSeconds, state.Steps);
             }
 
-            if (state.IsDone)
+            if (state.IsDone && !state.IsEnded)
+            {
+                // Refresh the saved session after a successful run, so an
+                // auto-login or a takeover isn't repeated next time. Never
+                // after a failed or ended run: its state may be half signed in.
+                await context.SaveSessionAsync(logger);
                 await TryWriteLearnedSkillAsync(input, state, linkedCts.Token);
+            }
 
             return BuildResult(input, state);
         }
@@ -157,7 +192,8 @@ public sealed class BrowserTaskCapability(
         }
     }
 
-    private static string BuildUserPrompt(BrowserTaskInput input, string? primingText)
+    private static string BuildUserPrompt(
+        BrowserTaskInput input, CredentialReference? credential, bool savedSessionLoaded, string? primingText)
     {
         var sb = new StringBuilder();
         sb.Append("Intent: ").AppendLine(input.Intent);
@@ -165,8 +201,15 @@ public sealed class BrowserTaskCapability(
             sb.Append("Starting URL: ").AppendLine(input.Url.ToString());
         sb.Append("Allowed hosts: ").AppendLine(string.Join(", ", input.Allowlist.Patterns));
         sb.Append("Step budget: ").Append(input.MaxSteps).Append(" steps / ").Append(input.MaxSeconds).AppendLine("s wall-clock.");
-        if (input.CredentialId is not null)
-            sb.AppendLine("A credential id was provided but is not yet exposed as a tool. If authentication is required, call fail().");
+        if (credential is not null)
+        {
+            // Field names (keys) only — never values.
+            sb.Append("A credential is available for signing in. Its fields: ")
+              .Append(string.Join(", ", credential.Values.Keys.Order(StringComparer.Ordinal)))
+              .AppendLine(". Use fill_credential(ref, field) to type them; you never see the values.");
+        }
+        if (savedSessionLoaded)
+            sb.AppendLine("A saved session for this credential was loaded; check whether you are already signed in before logging in.");
         if (input.SessionRef is not null)
             sb.AppendLine("This run resumes an earlier, suspended attempt: the browser starts with that attempt's cookies and storage, but not its page. Work from the intent again.");
         if (!string.IsNullOrWhiteSpace(primingText))
@@ -311,11 +354,8 @@ public sealed class BrowserTaskCapability(
     private static BrowserTaskResult BuildResult(BrowserTaskInput input, BrowserTaskState state)
     {
         var navigations = state.Navigations.Select(u => u.ToString()).ToList();
-        if (state.EndedBy is { } outcome)
-        {
-            var (status, summary) = DescribeEnded(outcome, state.EndedAction ?? "the step");
-            return new BrowserTaskResult(status, summary, null, state.Steps, navigations, state.SessionRef);
-        }
+        if (state.EndedStatus is { } status)
+            return new BrowserTaskResult(status, state.EndedSummary, null, state.Steps, navigations, state.SessionRef);
 
         return new BrowserTaskResult(
             Status: state.IsDone ? "done" : state.IsFailed ? "failed" : "incomplete",
@@ -328,27 +368,6 @@ public sealed class BrowserTaskCapability(
             Steps: state.Steps,
             Navigations: navigations);
     }
-
-    /// <summary>
-    /// The status and caller-facing summary for work a confirmation stopped:
-    /// <c>rejected</c> (declined, or nobody could be asked) or <c>suspended</c>
-    /// (timed out, or the pod was full; resumable with the sessionRef).
-    /// </summary>
-    internal static (string Status, string Summary) DescribeEnded(ConfirmationOutcome outcome, string action) => outcome switch
-    {
-        ConfirmationOutcome.Rejected => ("rejected",
-            $"The human rejected \"{action}\", so it was not done. Don't retry it without asking them."),
-        ConfirmationOutcome.Unavailable => ("rejected",
-            $"\"{action}\" needs a human to confirm it, and this call has no way to ask, so it was not done. "
-            + "Run the tool as an MCP task, or call it from a client that supports elicitation."),
-        ConfirmationOutcome.TimedOut => ("suspended",
-            $"Nobody confirmed \"{action}\" in time, so it was not done. The browser state was saved: call the tool "
-            + "again with the same arguments plus this sessionRef to resume."),
-        ConfirmationOutcome.HoldRefused => ("suspended",
-            $"\"{action}\" needs confirmation, but Foragent is already holding its maximum of waiting browser sessions, "
-            + "so it was not done. The browser state was saved: retry later with this sessionRef to resume."),
-        _ => ("failed", $"\"{action}\" was not done."),
-    };
 }
 
 /// <summary>

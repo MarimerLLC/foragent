@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Foragent.Agent.Mcp;
+using Foragent.Agent.Takeover;
 using Foragent.Agent.Tests.BrowserTask;
 using Foragent.Browser;
 using Foragent.Capabilities;
@@ -65,12 +66,18 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
     /// <summary>
     /// Starts the server. <paramref name="chatClient"/> is the raw model; the
     /// harness wraps it with function invocation the way production does.
+    /// With <paramref name="takeover"/>, <c>Takeover:PublicBaseUrl</c> is the
+    /// harness's own address, so takeover links point back at it.
     /// </summary>
     public static async Task<ForagentServerHarness> StartAsync(
-        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings = null)
+        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings = null, bool takeover = false)
     {
         var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        // Takeover links need the address before the server starts (the
+        // options are read when the endpoints are mapped), so pick a free
+        // port up front instead of letting Kestrel choose.
+        var port = takeover ? FreePort() : 0;
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         builder.Logging.ClearProviders();
         var config = new Dictionary<string, string?>
         {
@@ -82,6 +89,8 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
             [$"Credentials:{CanaryCredentialId}:Values:identifier"] = "someone",
             [$"Credentials:{CanaryCredentialId}:Values:password"] = CanarySecret,
         };
+        if (takeover)
+            config["Takeover:PublicBaseUrl"] = $"http://127.0.0.1:{port}";
         foreach (var (key, value) in settings ?? new Dictionary<string, string?>())
             config[key] = value;
         builder.Configuration.AddInMemoryCollection(config);
@@ -100,9 +109,11 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
             new InMemoryMcpTaskStore { DefaultPollIntervalMs = 20 });
 
         var app = builder.Build();
+        app.UseWebSockets();
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapForagentMcp();
+        app.MapForagentTakeover();
         await app.StartAsync();
 
         var address = app.Services.GetRequiredService<IServer>()
@@ -110,17 +121,32 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         return new ForagentServerHarness(app, new Uri(address), browser, skills);
     }
 
+    private static int FreePort()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    internal TakeoverRegistry Takeovers => Services.GetRequiredService<TakeoverRegistry>();
+
+    public IStorageStateStore SavedSessions => Services.GetRequiredService<IStorageStateStore>();
+
     public IServiceProvider Services => _app.Services;
 
     /// <summary>
     /// Connects an MCP client that authenticates with <paramref name="apiKey"/>
     /// and answers elicitation with <paramref name="elicit"/> (no elicitation
-    /// capability when null).
+    /// capability when null). Like RockBot, a client with a handler advertises
+    /// form mode only, unless <paramref name="urlElicitation"/> also asks for
+    /// URL mode. <paramref name="recorder"/> sees every HTTP exchange.
     /// </summary>
     public async Task<McpClient> ConnectAsync(
         string? apiKey = ApiKey,
         Func<ElicitRequestParams?, CancellationToken, ValueTask<ElicitResult>>? elicit = null,
-        RetryRewriter? rewriteRetry = null)
+        RetryRewriter? rewriteRetry = null,
+        bool urlElicitation = false,
+        RecordingHandler? recorder = null)
     {
         var transport = new HttpClientTransportOptions
         {
@@ -132,13 +158,20 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         var options = new McpClientOptions();
         if (elicit is not null)
             options.Handlers = new McpClientHandlers { ElicitationHandler = elicit };
-        var http = rewriteRetry is null
+        if (urlElicitation)
+            options.Capabilities = new ClientCapabilities { Elicitation = new ElicitationCapability { Form = new(), Url = new() } };
+
+        HttpMessageHandler handler = new HttpClientHandler();
+        if (recorder is not null)
+        {
+            recorder.InnerHandler = handler;
+            handler = recorder;
+        }
+        if (rewriteRetry is not null)
+            handler = new RetryRewritingHandler(apiKey, rewriteRetry) { InnerHandler = handler };
+        var http = rewriteRetry is null && recorder is null
             ? new HttpClientTransport(transport)
-            : new HttpClientTransport(
-                transport,
-                new HttpClient(new RetryRewritingHandler(apiKey, rewriteRetry) { InnerHandler = new HttpClientHandler() }),
-                null,
-                ownsHttpClient: true);
+            : new HttpClientTransport(transport, new HttpClient(handler), null, ownsHttpClient: true);
         var client = await McpClient.CreateAsync(http, options);
         _clients.Add(client);
         return client;
@@ -302,4 +335,31 @@ internal sealed class BlockingChatClient : IChatClient
     public object? GetService(Type serviceType, object? serviceKey = null) => null;
 
     public void Dispose() { }
+}
+
+/// <summary>Records every MCP request and response body (responses are buffered first).</summary>
+internal sealed class RecordingHandler : DelegatingHandler
+{
+    private readonly List<string> _bodies = [];
+
+    public IReadOnlyList<string> Bodies
+    {
+        get { lock (_bodies) return [.. _bodies]; }
+    }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.Content is not null)
+            Add(await request.Content.ReadAsStringAsync(cancellationToken));
+        var response = await base.SendAsync(request, cancellationToken);
+        await response.Content.LoadIntoBufferAsync(cancellationToken);
+        Add(await response.Content.ReadAsStringAsync(cancellationToken));
+        return response;
+    }
+
+    private void Add(string body)
+    {
+        lock (_bodies)
+            _bodies.Add(body);
+    }
 }

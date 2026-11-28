@@ -110,7 +110,10 @@ pluggable broker — the calling agent never sees credential values. When
 a step needs a human (a login, captcha or 2FA challenge, or approval of
 a consequential action), Foragent asks through MCP elicitation; for a
 takeover, the elicitation is a URL to a live view of Foragent's own
-browser, so the human's password never passes through the caller.
+browser, so the human's password never passes through the caller. The
+live view is served by Foragent itself, next to `/mcp`, at
+`/takeover/{token}` (a page, a WebSocket for frames and input, and a
+completion endpoint), on the public base URL the operator configures.
 
 ### 3.2 Why a dedicated agent rather than direct MCP usage
 
@@ -233,9 +236,9 @@ as an expired one), single-use (a resume consumes the ref), and live for
 count, per tenant (`MaxSessionStatesPerTenant`, default 8) and per pod
 (`MaxSessionStates`, default 64); saving beyond a cap evicts the oldest.
 The saved state is credential-class: never logged, never returned, only
-its ref. Step 11 keeps it in an in-memory store, so a pod restart drops
-it like an in-flight task (§3.6); step 12 persists it through the broker
-(§6.5). All of these are the `ForagentHold` config section. A call that
+its ref. It stays in an in-memory store, so a pod restart drops it like
+an in-flight task (§3.6). The long-lived signed-in session per
+credential is a separate, persistent store (§6.5). All of these are the `ForagentHold` config section. A call that
 has no way to ask a human at all is answered `rejected` at once: it
 takes no hold slot and saves no state, since a "retry later" could never
 succeed.
@@ -559,10 +562,64 @@ pass, it asks for a **human takeover**:
   model or a tool argument.
 - The URL is **one-time, short-lived, and bound to the task and the
   caller**. It can't be reused or opened by another caller.
-- On success Foragent exports `storageState` and persists it through the
-  credential broker as a credential-class secret (§6.5), so later tasks
-  with the same `credentialId` skip the login. The planner then
+- On success Foragent exports `storageState` and saves it as a
+  credential-class secret under the task's `credentialId` (§6.5), so later
+  tasks with the same `credentialId` skip the login. The planner then
   re-snapshots and carries on.
+
+**How the takeover works (step 12).** The planner has a
+`request_takeover(reason)` tool. Its prompt says to call it for a
+captcha, a 2FA prompt, a login wall it has no credential for, or anything
+else it can't or shouldn't do itself, and never to ask for a password or
+code. The call pauses the `maxSeconds` budget, like `confirm`, and goes
+through the takeover gate, the confirmation gate's twin: it takes a hold
+slot, saves `storageState`, and registers the takeover.
+
+- **The link.** `{Takeover:PublicBaseUrl}/takeover/{token}`. The token is
+  a Data Protection token from an ephemeral key ring, time-limited to the
+  hold timeout, that names the takeover and its tenant and caller. A
+  restart voids every link along with the takeovers they point to. The
+  link goes only into the elicitation's `url`, never into its message, a
+  tool result, progress or a log.
+- **The claim.** The first browser to open the page claims it: it gets an
+  HttpOnly, `SameSite=Strict` cookie (`Secure` on https), scoped to the
+  takeover's path, that holds a 128-bit secret. The WebSocket and the
+  completion endpoint require it, so a second browser gets 410, and a
+  tampered, expired, unknown or ended token gets 404 with no detail.
+  Responses carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`
+  (the token is in the URL), `X-Frame-Options: DENY` and a nonce-based
+  CSP.
+- **The view.** A self-contained page: a canvas, the reason, the page's
+  host, and two buttons, "Done" and "I can't do this". Over the WebSocket
+  the server sends JPEG frames from a CDP screencast of the task's own
+  page, acknowledged one at a time so a slow viewer gets fewer frames, not
+  a backlog. The client sends mouse, wheel, key and text events, which
+  Foragent replays with Playwright's mouse and keyboard. Navigation the
+  human starts still goes through the context's allowlist route handler
+  (§7.1), so they can't browse off-list. The screencast runs only while a
+  viewer is connected. Input content is never logged. The frames show what
+  the page shows, so a masked password field stays masked.
+- **Completion.** The URL elicitation's answer is the human's consent to
+  open the link, not the end of the takeover. "Done" or "I can't do this"
+  in the page ends it. The two race: a task-mode human may open the link
+  before their client reports the answer, so whichever comes first
+  decides. After "Done" Foragent sends `notifications/elicitation/complete`
+  on a best-effort basis (on a stateless server it only reaches a client
+  whose request stream is still open); the real signal is the tool call
+  continuing.
+- **Outcomes.** "Done" clears the planner's typed values and approvals,
+  saves the session under the `credentialId` if there is one, and tells
+  the planner to re-snapshot. A declined offer or "I can't do this" ends
+  the task `rejected`. A client without URL-mode elicitation, or a server
+  without `Takeover:PublicBaseUrl`, also ends it `rejected`, with a
+  summary saying which. A timeout or a full pod ends it `suspended`, with a
+  `sessionRef`, as for a confirmation. The live view closes and the link
+  stops working on every path.
+- **No fallback to a form.** A client that advertises form mode only
+  (RockBot's bridge today) never gets the link in a form-mode
+  elicitation. A form answer may come from a model, and the link would
+  land in its context and logs. The one-time claim only helps if the human
+  opens the link first.
 
 **3. Confirmation before a consequential step — Foragent asks.** The
 caller's gate (for RockBot, its consequential-action gate) only sees the
@@ -696,15 +753,38 @@ add one." In v0.3 the catalog is the MCP resource `foragent://credentials`
 
 Browser session state (cookies, localStorage, etc.) is treated as a
 credential. After successful login — including a login the human
-completed in a takeover (§5.7) — `storageState` is exported and
-persisted via the broker as a separate credential reference, stored
-under the task's `credentialId`. Subsequent
+completed in a takeover (§5.7) — `storageState` is exported and saved
+under the tenant and the task's `credentialId`. Subsequent
 tasks load the stored session rather than re-authenticating, reducing
 2FA challenges and login latency. A context held for a human (§3.5)
 exports its `storageState` before waiting, so it can be resumed.
 
-Storage state is refreshed periodically (default: weekly) or on demand
-when it is detected as expired.
+**As built (step 12).** Saved sessions live in an `IStorageStateStore`,
+separate from the read-only `ICredentialBroker`:
+
+- `browser_task` with a `credentialId` and no `sessionRef` loads the
+  saved session for that tenant and id and seeds the new context with it.
+  The planner is told so and checks whether it is already signed in. A
+  `sessionRef` wins, because it is newer.
+- The session is saved after a takeover completes and again when the task
+  ends `done`, so an auto-login or a takeover isn't repeated next time.
+  It is never saved after a failed or ended run.
+- `learn_form_schema` and `execute_form_batch` load it too (read-only:
+  they never log in, hand over the browser or save). A form behind a
+  login is reached by signing in first with `browser_task` under the same
+  `credentialId`.
+- Two stores ship. The in-memory store is the default and the one tests
+  use. The file store (`ForagentSessions:Path`, default `data/sessions`)
+  keeps one file per tenant and id. The file name is the SHA-256 of both,
+  so neither appears on disk. The content is a Data Protection-encrypted
+  envelope whose tenant and id are checked on load, so a file copied onto
+  another tenant's name reads as nothing. Writes go to a temp file and are
+  moved into place. The key ring is at `ForagentSessions:KeysPath`
+  (default `data/keys`). On Linux it is not encrypted at rest, so the
+  files are only as safe as the volume. Step 13 adds a Kubernetes
+  Secret-backed store.
+- An entry older than `ForagentSessions:MaxAge` (default 7 days) loads as
+  nothing, so the planner logs in again. There is no proactive refresh.
 
 ### 6.6 Two-factor authentication
 
@@ -723,10 +803,34 @@ When a real 2FA challenge occurs (v0.3):
 (v0.2 planned to carry the code back through A2A `input-required`. The
 takeover keeps the code out of the caller entirely.)
 
-TOTP secrets are **not** stored alongside passwords by default. Doing so
-defeats the purpose of 2FA (a single-store breach exposes both factors).
-TOTP-via-broker is supported but discouraged; the human-in-the-loop
-flow is the recommended pattern.
+**Logging in with a credential (step 12).** With a `credentialId`, the
+planner gets a `fill_credential(ref, field)` tool, and its prompt lists
+the credential's field names (never values). The tool types one field
+into an input without the model seeing it: the value never appears in a
+model message, a tool result, progress, the task result or a log (the
+ref and field name are logged). It refuses when:
+
+- the page's host isn't in the credential's own `Hosts`
+  (`Credentials:{id}:Hosts`, comma-separated or an array), or, when it has
+  none, isn't in the task's allowlist, which must then not be `*`;
+- a non-identifier field (anything but `identifier`, `username`, `email`,
+  `login`, `handle` and the like; so `password`, a PIN or a token) would
+  go into an input whose type isn't `password`;
+- the field is unknown (the message lists the valid names), or the
+  element can't be inspected.
+
+A filled field is recorded as a masked value for any later confirmation.
+A "Log in" / "Sign in" submit on the page `fill_credential` just typed
+into needs no confirmation, since signing in sends nothing on the user's
+behalf. Any other consequential click still does. These are guards, not
+guarantees: a hostile page on an allowed host could still steer the
+planner to the wrong password field, which is why the host binding and
+the password-only rule exist. Takeover is the fallback for a captcha, 2FA
+or a login the credential can't complete.
+
+TOTP secrets are **not** stored alongside passwords. Doing so defeats the
+purpose of 2FA (a single-store breach exposes both factors). TOTP via the
+broker is not implemented (§12); the takeover is the pattern for a code.
 
 ---
 
@@ -945,10 +1049,17 @@ hard design questions until usage forces them.
     waits, with `suspended` results resumable by `sessionRef` (§3.5).
     Elicitation through the task store for tasks, and MRTR with a parked
     run for plain calls.
-12. **Takeover + session persistence.** The live-view takeover page, a
-    URL-mode elicitation with a one-time token bound to task and caller,
-    and `storageState` persisted through the broker and reused (§5.7,
-    §6.5, §6.6).
+12. **Takeover + session persistence — shipped.** The planner's
+    `request_takeover` tool opens a live view of the task's own browser
+    (CDP screencast plus input forwarding) at `/takeover/{token}`, offered
+    through a URL-mode elicitation and claimed by the first browser that
+    opens it (§5.7). Saved sessions per tenant and `credentialId` in a
+    writable `IStorageStateStore` (in memory, or Data Protection-encrypted
+    files), loaded by all three tools and refreshed after a takeover or a
+    `done` run (§6.5). A `fill_credential(ref, field)` tool for auto-login,
+    bound to the credential's hosts and to password inputs, with takeover
+    as the fallback (§6.6). A client without URL-mode elicitation gets a
+    clean `rejected`.
 13. **Production readiness.** The Kubernetes-secrets broker (§6.3),
     deploy manifests with NetworkPolicy egress limits (§7.2), and a
     secret-leak test sweep across tool results, logs and traces.
@@ -1037,6 +1148,10 @@ These are real design questions deferred until usage forces an answer.
 3. **Storage state encryption at rest.** Storage state is sensitive but
    not as sensitive as raw credentials. Does it need stronger protection
    than the credential broker provides, or is broker-level fine?
+   *Step 12:* the file store encrypts each entry with Data Protection, but
+   its key ring sits unencrypted on the same volume, so the protection is
+   the volume's. Step 13's Secret-backed store moves it to the cluster's
+   secret handling; still open whether that is enough.
 4. **Capability versioning.** When a capability's contract changes, how
    is that signalled to callers? In v0.3 the tool's input and output
    schemas are the contract, and MCP clients re-read them through
@@ -1057,6 +1172,9 @@ These are real design questions deferred until usage forces an answer.
 8. **Retry and failure semantics for batches.** In `execute-form-batch`,
    is a row failure fatal or per-row? How are partial results streamed?
    Needed by step 8.
+9. **TOTP.** Stays unsupported after step 12: a 2FA code is entered by a
+   human in a takeover (§6.6). Revisit only if an unattended caller needs
+   2FA and accepts the single-store risk.
 
 ---
 
@@ -1076,8 +1194,8 @@ need to be revisited.
 | 7 | Foragent depends on RockBot framework via versioned NuGet | Forces real release discipline on the framework side. |
 | 8 | Credentials by reference, never by value | Calling agent never sees credential contents; minimizes blast radius from prompt injection or log exfiltration. |
 | 9 | ICredentialBroker is pluggable; ship in-memory + k8s-secrets | Most users want different secret stores; abstraction lets them bring their own. |
-| 10 | Storage state persisted as credential-class secret | Avoids repeated logins and 2FA challenges; same security model as raw credentials. |
-| 11 | 2FA handled by a human in the loop, not stored TOTP. **Amended in v0.3:** the human completes the step in a takeover of Foragent's browser (#24), not by passing the code through the caller via `input-required`. | Storing TOTP defeats 2FA; human-in-loop preserves the security property. The takeover also keeps the code out of the caller's model and logs. |
+| 10 | Storage state persisted as credential-class secret. **Step 12:** in a writable `IStorageStateStore` keyed by tenant and `credentialId` (in memory, or Data Protection-encrypted files), not through the read-only broker. | Avoids repeated logins and 2FA challenges; same security model as raw credentials. A separate store keeps `ICredentialBroker` read-only, so backends that can't be written to still work. |
+| 11 | 2FA handled by a human in the loop, not stored TOTP. **Amended in v0.3:** the human completes the step in a takeover of Foragent's browser (#24), not by passing the code through the caller via `input-required`. **Step 12:** passwords are typed by a `fill_credential` tool the model calls by field name, bound to the credential's hosts and to password inputs; takeover is the fallback. | Storing TOTP defeats 2FA; human-in-loop preserves the security property. The takeover also keeps the code out of the caller's model and logs. |
 | 12 | Multi-tenant from day one, even with one tenant | Designing for multi-tenant later is painful; designing for it and having one tenant is easy. |
 | 13 | MIT license | Matches CSLA and the broader .NET OSS ecosystem. |
 | 14 | .NET 10, C# latest | Current stable .NET as of project start. |
@@ -1090,5 +1208,5 @@ need to be revisited.
 | 21 | Serve Foragent over MCP (streamable HTTP + Tasks extension), and drop A2A | Every reason for A2A (#3) now has an MCP equivalent (§3.3). RockBot's MCP bridge is far more capable than its A2A path, and any MCP client can call Foragent. Tools stay task-level (#2, §3.2) — this is a transport change, not a move to a Playwright MCP server. |
 | 22 | Tool annotations drive the caller's gate: `browser_task` and `execute_form_batch` never claim `readOnlyHint: true` | RockBot's bridge routes any tool without `readOnlyHint: true` through its consequential-action gate. Claiming read-only on a tool that can post or submit would skip it. |
 | 23 | Foragent confirms consequential steps itself, with a per-call `confirm` policy (`always` default; `never` only for callers explicitly allowed). Step 11: the planner calls a `confirm` tool before a consequential click, and `click` refuses one the classifier flags without a fresh approval. | The caller's gate approves the intent of the `browser_task` call; the irreversible click happens later inside Foragent's loop. Only Foragent sees the concrete payload at that moment. The planner rule is the control; the click-side check is a backstop. §7.3 stays absolute. |
-| 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. |
+| 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser. **Step 12:** the link is claimed by the first browser that opens it (an HttpOnly, SameSite=Strict cookie); a client without URL-mode elicitation gets `rejected`, never a form-mode fallback carrying the link. | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. A form answer may come from a model, so a link in a form would land in its context. |
 | 25 | Bounded hold for in-task human waits: `HoldTimeout` (default 10 min), `MaxHeldContexts` per pod, `storageState` exported before waiting, resumable failure on timeout. Step 11: the resumable failure is status `suspended` with a tenant-scoped `sessionRef`, passed back as an argument. | Takeover and confirmation need a live context while a human responds. Bounding the wait keeps Chromium memory and isolation (§3.5–3.6) under control; saved state makes a timeout recoverable instead of lost. |

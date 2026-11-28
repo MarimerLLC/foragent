@@ -22,17 +22,19 @@ public sealed class LearnFormSchemaCapability(
     ICredentialBroker credentialBroker,
     FormSchemaEnricher enricher,
     ISkillStore skillStore,
+    IStorageStateStore savedSessions,
     ILogger<LearnFormSchemaCapability> logger)
 {
     public async Task<CapabilityOutcome<LearnFormSchemaResult>> ExecuteAsync(
         LearnFormSchemaInput input,
+        ICallerContext caller,
         ITaskInteraction interaction,
         CancellationToken ct)
     {
-        // credentialId is accepted for future use (authenticated forms); resolve
-        // to fail fast and audit-log access if supplied. Not consumed by the
-        // scan itself — the caller should pre-authenticate via browser_task and
-        // rely on storage-state (spec §6.5, step 12) to reach the form.
+        // A form behind a login is reached with the session an earlier
+        // browser_task signed in with under the same credentialId (spec §6.5).
+        // The credential itself is only resolved to fail fast on an unknown id:
+        // this tool never logs in or hands over the browser.
         if (input.CredentialId is not null)
         {
             try
@@ -45,11 +47,15 @@ public sealed class LearnFormSchemaCapability(
             }
         }
 
+        var storageState = input.CredentialId is null
+            ? null
+            : await SavedSessionLoader.TryLoadAsync(savedSessions, caller, input.CredentialId, logger, ct);
+
         FormSchema schema;
         try
         {
             await interaction.ReportProgressAsync($"Opening {input.Url.Host}", cancellationToken: ct);
-            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, ct);
+            await using var session = await browserFactory.CreateSessionAsync(input.Allowlist.IsAllowed, storageState, ct);
             await using var page = await session.OpenPageAsync(input.Url, ct);
 
             var selector = string.IsNullOrWhiteSpace(input.FormSelector) ? "form" : input.FormSelector!;

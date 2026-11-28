@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using Foragent.Browser;
 using Foragent.Capabilities.Confirmation;
+using Foragent.Capabilities.Takeover;
+using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 
@@ -17,10 +19,19 @@ namespace Foragent.Capabilities.BrowserTask;
 /// and one <see cref="BrowserTaskState"/>.
 /// </summary>
 /// <remarks>
+/// <para>
 /// <c>confirm</c> asks the human before a consequential click (spec §5.7
 /// item 3). <c>click</c> enforces it as a backstop: a click the
 /// <see cref="ConsequentialClassifier"/> flags needs a matching one-shot
 /// approval, and a prohibited one (§7.3) is refused even when approved.
+/// </para>
+/// <para>
+/// <c>request_takeover</c> hands the browser to the human for a login wall,
+/// captcha or 2FA step (§5.7 item 2). <c>fill_credential</c>, offered only
+/// when the task has a <c>credentialId</c>, types one credential field by
+/// name: the value never reaches the model, a tool result, progress or a log
+/// (§6.6). The resolved credential lives only in this object.
+/// </para>
 /// </remarks>
 internal sealed class BrowserTaskTools
 {
@@ -30,7 +41,9 @@ internal sealed class BrowserTaskTools
     private readonly BrowserTaskState _state;
     private readonly HostAllowlist _allowlist;
     private readonly ITaskInteraction _interaction;
-    private readonly BrowserTaskConfirmation _confirmation;
+    private readonly BrowserTaskContext _context;
+    private readonly CredentialReference? _credential;
+    private readonly HostAllowlist? _credentialHosts;
     private readonly ILogger _logger;
 
     public BrowserTaskTools(
@@ -38,14 +51,17 @@ internal sealed class BrowserTaskTools
         BrowserTaskState state,
         HostAllowlist allowlist,
         ITaskInteraction interaction,
-        BrowserTaskConfirmation confirmation,
+        BrowserTaskContext context,
+        CredentialReference? credential,
         ILogger logger)
     {
         _page = page;
         _state = state;
         _allowlist = allowlist;
         _interaction = interaction;
-        _confirmation = confirmation;
+        _context = context;
+        _credential = credential;
+        _credentialHosts = credential is { AllowedHosts.Count: > 0 } ? TryParse(credential.AllowedHosts) : null;
         _logger = logger;
     }
 
@@ -60,41 +76,58 @@ internal sealed class BrowserTaskTools
             _state.Steps,
             _state.MaxSteps == int.MaxValue ? null : _state.MaxSteps);
 
-    public AIFunction[] BuildFunctions() =>
-    [
-        AIFunctionFactory.Create(
-            Snapshot,
-            name: "snapshot",
-            description: "Capture a ref-annotated accessibility snapshot of the current page. Returns a YAML-ish aria tree where each interactive element carries [ref=eN]; pass those refs to click/type/wait_for. Re-snapshot after every click/type/navigate — refs from a previous snapshot are invalid once the page mutates."),
-        AIFunctionFactory.Create(
-            Navigate,
-            name: "navigate",
-            description: "Navigate the current page to an absolute URL. The URL's host must be on the task's allowlist; off-list navigation is rejected before the request is issued."),
-        AIFunctionFactory.Create(
-            Click,
-            name: "click",
-            description: "Click an element by ref (e.g. 'e12'). Refs come from the most recent snapshot. A click that posts, sends, submits, deletes or publishes is refused unless confirm(ref, ...) approved it first."),
-        AIFunctionFactory.Create(
-            Type,
-            name: "type",
-            description: "Fill an input/textarea/contenteditable identified by ref. Pass the target value; prior contents are replaced."),
-        AIFunctionFactory.Create(
-            WaitFor,
-            name: "wait_for",
-            description: "Wait until the element identified by ref is visible. Use after an action that triggers navigation or async UI update."),
-        AIFunctionFactory.Create(
-            Confirm,
-            name: "confirm",
-            description: "Call before clicking anything that posts, sends, submits, deletes or publishes. Asks the human to approve the click on ref, showing them the action, your summary, the page and the values typed on it. On approval, click that ref next. A rejection is final: stop and return."),
-        AIFunctionFactory.Create(
+    public AIFunction[] BuildFunctions()
+    {
+        var functions = new List<AIFunction>
+        {
+            AIFunctionFactory.Create(
+                Snapshot,
+                name: "snapshot",
+                description: "Capture a ref-annotated accessibility snapshot of the current page. Returns a YAML-ish aria tree where each interactive element carries [ref=eN]; pass those refs to click/type/wait_for. Re-snapshot after every click/type/navigate — refs from a previous snapshot are invalid once the page mutates."),
+            AIFunctionFactory.Create(
+                Navigate,
+                name: "navigate",
+                description: "Navigate the current page to an absolute URL. The URL's host must be on the task's allowlist; off-list navigation is rejected before the request is issued."),
+            AIFunctionFactory.Create(
+                Click,
+                name: "click",
+                description: "Click an element by ref (e.g. 'e12'). Refs come from the most recent snapshot. A click that posts, sends, submits, deletes or publishes is refused unless confirm(ref, ...) approved it first."),
+            AIFunctionFactory.Create(
+                Type,
+                name: "type",
+                description: "Fill an input/textarea/contenteditable identified by ref. Pass the target value; prior contents are replaced. Never use it for a password or a one-time code."),
+            AIFunctionFactory.Create(
+                WaitFor,
+                name: "wait_for",
+                description: "Wait until the element identified by ref is visible. Use after an action that triggers navigation or async UI update."),
+            AIFunctionFactory.Create(
+                Confirm,
+                name: "confirm",
+                description: "Call before clicking anything that posts, sends, submits, deletes or publishes. Asks the human to approve the click on ref, showing them the action, your summary, the page and the values typed on it. On approval, click that ref next. A rejection is final: stop and return."),
+            AIFunctionFactory.Create(
+                RequestTakeover,
+                name: "request_takeover",
+                description: "Call when a login wall, captcha, 2FA prompt or anything you can't or shouldn't do yourself blocks the task; the human does it in this browser. Never ask for a password or code. When it returns, call snapshot and continue. If it says the task ended, stop."),
+        };
+
+        if (_credential is not null)
+        {
+            functions.Add(AIFunctionFactory.Create(
+                FillCredential,
+                name: "fill_credential",
+                description: "Type one field of the task's credential into the input identified by ref, without you ever seeing the value. 'field' is a field name from the prompt, e.g. 'identifier' or 'password'. A password goes only into a password input. Use this, never type(), for login fields."));
+        }
+
+        functions.Add(AIFunctionFactory.Create(
             Done,
             name: "done",
-            description: "Mark the task complete. Pass a short summary of what was accomplished and optionally a structured result string. After calling done, stop emitting tool calls."),
-        AIFunctionFactory.Create(
+            description: "Mark the task complete. Pass a short summary of what was accomplished and optionally a structured result string. After calling done, stop emitting tool calls."));
+        functions.Add(AIFunctionFactory.Create(
             Fail,
             name: "fail",
-            description: "Mark the task failed with a reason explaining what went wrong. After calling fail, stop emitting tool calls.")
-    ];
+            description: "Mark the task failed with a reason explaining what went wrong. After calling fail, stop emitting tool calls."));
+        return [.. functions];
+    }
 
     private const string BudgetMessage = "Step budget exhausted — call done() with whatever was achieved, or fail() with a reason. Do not call other tools.";
 
@@ -163,9 +196,17 @@ internal sealed class BrowserTaskTools
 
         // One-shot: any click consumes every approval, so a later
         // consequential click always asks again.
-        var approved = _state.TryConsumeApproval(@ref, element, _page.CurrentUrl);
+        var url = _page.CurrentUrl;
+        var approved = _state.TryConsumeApproval(@ref, element, url);
         var consequential = ConsequentialClassifier.IsConsequential(element);
-        if (!approved && consequential)
+        // Submitting a login form the credential was just filled into
+        // signs in; it sends nothing on the user's behalf, so it needs no
+        // confirmation. Narrow on purpose: a "Sign in"/"Log in" name, on the
+        // page fill_credential typed into.
+        var loginSubmit = !approved && consequential
+            && _state.CredentialFilledOn(url)
+            && ConsequentialClassifier.IsLoginSubmit(element);
+        if (!approved && consequential && !loginSubmit)
         {
             _logger.LogInformation(
                 "browser_task step {Step}: refused unconfirmed consequential click ref={Ref}", _state.Steps, @ref);
@@ -176,9 +217,10 @@ internal sealed class BrowserTaskTools
         await _page.ClickByRefAsync(@ref);
         // The approved payload has been sent: a later confirmation on this
         // page must not show those values again as about to be sent.
-        if (approved)
+        if (approved || loginSubmit)
             _state.ClearTyped();
-        _logger.LogInformation("browser_task step {Step}: click ref={Ref}", _state.Steps, @ref);
+        _logger.LogInformation("browser_task step {Step}: click ref={Ref}{Login}", _state.Steps, @ref,
+            loginSubmit ? " (login submit)" : "");
         await ReportStepAsync($"click {@ref}");
         return $"Clicked {@ref}. Call snapshot to see the resulting page.";
     }
@@ -211,6 +253,66 @@ internal sealed class BrowserTaskTools
             _state.Steps, @ref, text.Length);
         await ReportStepAsync($"type into {@ref}");
         return $"Typed into {@ref}.";
+    }
+
+    [Description("Type one credential field into an input, without seeing its value.")]
+    private async Task<string> FillCredential(
+        [Description("The element ref (e.g. 'e12') of the input, from the latest snapshot.")] string @ref,
+        [Description("The credential field to type, e.g. 'identifier' or 'password'.")] string field)
+    {
+        if (_state.IsEnded) return EndedMessage;
+        if (_state.BudgetExhausted) return BudgetMessage;
+        _state.IncrementStep();
+        var credential = _credential!;
+        field = field?.Trim() ?? "";
+
+        if (!credential.Values.ContainsKey(field))
+            return $"Unknown credential field '{field}'. Valid fields: {string.Join(", ", credential.Values.Keys.Order(StringComparer.Ordinal))}.";
+
+        var url = _page.CurrentUrl;
+        if (!CredentialAllowedOn(url))
+        {
+            _logger.LogWarning("browser_task step {Step}: refused fill_credential field={Field} on {Host}: host not allowed for the credential",
+                _state.Steps, field, url.Host);
+            return $"Refused: this credential may not be typed on '{url.Host}'. If you still need to sign in, call request_takeover.";
+        }
+
+        // Fail closed: an element that can't be inspected isn't typed into.
+        var element = await TryDescribeAsync(@ref);
+        if (element is null)
+            return $"Could not inspect {@ref}, so nothing was typed. Call snapshot and use a current ref.";
+        if (!ConsequentialClassifier.IsIdentifierField(field) && element.InputType != "password")
+        {
+            _logger.LogWarning("browser_task step {Step}: refused fill_credential field={Field} into a non-password input ref={Ref}",
+                _state.Steps, field, @ref);
+            return $"Refused: '{field}' goes only into a password input, and {@ref} is not one. Call snapshot and pick the password field.";
+        }
+
+        string value;
+        try
+        {
+            value = credential.RequireText(field);
+        }
+        catch (InvalidOperationException)
+        {
+            return $"Credential field '{field}' is empty, so nothing was typed.";
+        }
+
+        _state.ClearApprovals();
+        await _page.TypeByRefAsync(@ref, value);
+        // Held for a confirmation payload only as a masked entry: the value
+        // itself never leaves this method.
+        _state.RecordTyped(
+            element.Path ?? $"ref:{@ref}",
+            element.Name.Length > 0 ? element.Name : @ref,
+            ConfirmationField.MaskedValue,
+            secret: true,
+            url);
+        _state.MarkCredentialFilled(url);
+        // The ref and field name only.
+        _logger.LogInformation("browser_task step {Step}: fill_credential ref={Ref} field={Field}", _state.Steps, @ref, field);
+        await ReportStepAsync($"fill credential into {@ref}");
+        return $"Filled the credential's '{field}' into {@ref}.";
     }
 
     [Description("Wait for an element to become visible.")]
@@ -261,11 +363,11 @@ internal sealed class BrowserTaskTools
 
         ConfirmationDecision decision;
         // Time spent waiting for the human doesn't count against maxSeconds.
-        using (_confirmation.Budget.Pause())
+        using (_context.Budget.Pause())
         {
-            decision = await _confirmation.Gate.ConfirmAsync(
-                _confirmation.Policy, request, _confirmation.Session, _confirmation.Caller,
-                _interaction, _confirmation.CallerToken);
+            decision = await _context.Confirmation.ConfirmAsync(
+                _context.Policy, request, _context.Session, _context.Caller,
+                _interaction, _context.CallerToken);
         }
 
         if (decision.IsApproved)
@@ -274,8 +376,45 @@ internal sealed class BrowserTaskTools
             return $"Approved. Click {@ref} now.";
         }
 
-        _state.Ended(decision.Outcome, request.Action, decision.SessionRef);
+        var (status, endedSummary) = EndedWork.Confirmation(decision.Outcome, request.Action);
+        _state.Ended(status, endedSummary, decision.SessionRef);
         _logger.LogInformation("browser_task step {Step}: confirmation {Outcome}; ending the task",
+            _state.Steps, decision.Outcome);
+        return EndedMessage;
+    }
+
+    [Description("Hand the browser to the human for a step you can't or shouldn't do.")]
+    private async Task<string> RequestTakeover(
+        [Description("One short sentence for the human: what they need to do, e.g. 'Solve the captcha' or 'Enter the 2FA code'.")] string reason)
+    {
+        if (_state.IsEnded) return EndedMessage;
+        if (_state.BudgetExhausted) return BudgetMessage;
+        _state.IncrementStep();
+        await ReportStepAsync("request takeover");
+
+        TakeoverDecision decision;
+        // Time the human spends in the browser doesn't count against maxSeconds.
+        using (_context.Budget.Pause())
+        {
+            decision = await _context.Takeover.RequestAsync(
+                ToolName, string.IsNullOrWhiteSpace(reason) ? "Finish this step" : reason.Trim(),
+                _page, _context.Session, _context.Caller, _interaction, _context.CallerToken);
+        }
+
+        if (decision.IsCompleted)
+        {
+            // The human may have typed, clicked and navigated: nothing the
+            // planner recorded still describes the page.
+            _state.ClearApprovals();
+            _state.ClearTyped();
+            await _context.SaveSessionAsync(_logger);
+            _logger.LogInformation("browser_task step {Step}: takeover completed", _state.Steps);
+            return "The human finished. Call snapshot and continue.";
+        }
+
+        var (status, summary) = EndedWork.Takeover(decision.Outcome);
+        _state.Ended(status, summary, decision.SessionRef);
+        _logger.LogInformation("browser_task step {Step}: takeover {Outcome}; ending the task",
             _state.Steps, decision.Outcome);
         return EndedMessage;
     }
@@ -301,6 +440,33 @@ internal sealed class BrowserTaskTools
         return "Task marked failed. Stop emitting tool calls.";
     }
 
+    /// <summary>
+    /// The credential may be typed on <paramref name="url"/>: its host is in
+    /// the credential's own hosts, or, when it has none, in the task's
+    /// allowlist, which must then not be <c>*</c>.
+    /// </summary>
+    private bool CredentialAllowedOn(Uri url)
+    {
+        if (!url.IsAbsoluteUri || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
+            return false;
+        if (_credential is { AllowedHosts.Count: > 0 })
+            return _credentialHosts?.IsAllowed(url) == true;
+        return !_allowlist.AllowsAnyHost && _allowlist.IsAllowed(url);
+    }
+
+    private static HostAllowlist? TryParse(IReadOnlyList<string> patterns)
+    {
+        try
+        {
+            return HostAllowlist.Parse(patterns);
+        }
+        catch (ArgumentException)
+        {
+            // A malformed host list allows nothing.
+            return null;
+        }
+    }
+
     /// <summary>The element's description, or null when it can't be inspected (detached, stale ref).</summary>
     private async Task<ElementDescription?> TryDescribeAsync(string elementRef)
     {
@@ -323,17 +489,47 @@ internal sealed class BrowserTaskTools
         + "Foragent never does these. Call fail() and explain.";
 }
 
-/// <summary>What the <c>confirm</c> tool needs beyond the page: the gate, the session to save, the caller and the policy.</summary>
-internal sealed record BrowserTaskConfirmation(
-    ConfirmationGate Gate,
+/// <summary>
+/// What the human-facing tools need beyond the page: the gates, the session
+/// to save, the caller, the policy, the budget, and where a signed-in session
+/// is saved for reuse.
+/// </summary>
+internal sealed record BrowserTaskContext(
+    ConfirmationGate Confirmation,
+    TakeoverGate Takeover,
+    IStorageStateStore SavedSessions,
     IBrowserSession Session,
     ICallerContext Caller,
     ConfirmPolicy Policy,
     BudgetClock Budget,
-    CancellationToken CallerToken);
+    string? CredentialId,
+    CancellationToken CallerToken)
+{
+    /// <summary>
+    /// Saves the context's storage state under the task's credential, so the
+    /// next task with it starts signed in (spec §6.5). A no-op without a
+    /// credential; a failure is logged, never thrown.
+    /// </summary>
+    public async Task SaveSessionAsync(ILogger logger)
+    {
+        if (CredentialId is null)
+            return;
+        try
+        {
+            var state = await Session.ExportStorageStateAsync(CallerToken);
+            await SavedSessions.SaveAsync(Caller.TenantId, CredentialId, state, CallerToken);
+            logger.LogInformation("Saved the browser session for credential {CredentialId}", CredentialId);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !CallerToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Could not save the browser session for credential {CredentialId}", CredentialId);
+        }
+    }
+}
 
 /// <summary>
-/// The wall-clock budget, pausable while a human answers a confirmation.
+/// The wall-clock budget, pausable while a human answers a confirmation or
+/// finishes a takeover.
 /// </summary>
 internal sealed class BudgetClock
 {
@@ -389,12 +585,14 @@ internal sealed class BudgetClock
 /// <summary>
 /// Shared state between the tool surface and the capability wrapper. Not
 /// thread-safe — a browser_task runs one tool at a time inside the
-/// function-invoking chat client.
+/// function-invoking chat client. Holds no credential value: a filled
+/// credential field is recorded masked.
 /// </summary>
 internal sealed class BrowserTaskState
 {
     private readonly List<TypedField> _typed = [];
     private Approval? _approval;
+    private string? _credentialPage;
 
     public int Steps { get; private set; }
     public int MaxSteps { get; set; } = int.MaxValue;
@@ -406,14 +604,14 @@ internal sealed class BrowserTaskState
     public string? FailureReason { get; private set; }
     public List<Uri> Navigations { get; } = [];
 
-    /// <summary>True once a confirmation that wasn't approved ended the task.</summary>
-    public bool IsEnded => EndedBy is not null;
+    /// <summary>True once a human step that didn't go ahead (a confirmation or a takeover) ended the task.</summary>
+    public bool IsEnded => EndedStatus is not null;
 
-    /// <summary>The outcome that ended the task, when <see cref="IsEnded"/>.</summary>
-    public ConfirmationOutcome? EndedBy { get; private set; }
+    /// <summary>The result status of an ended task: <c>rejected</c> or <c>suspended</c>.</summary>
+    public string? EndedStatus { get; private set; }
 
-    /// <summary>The action that was not confirmed.</summary>
-    public string? EndedAction { get; private set; }
+    /// <summary>The caller-facing summary of why the task ended.</summary>
+    public string? EndedSummary { get; private set; }
 
     /// <summary>The saved state to resume from, for a suspended task.</summary>
     public string? SessionRef { get; private set; }
@@ -441,10 +639,10 @@ internal sealed class BrowserTaskState
         FailureReason = reason;
     }
 
-    public void Ended(ConfirmationOutcome outcome, string action, string? sessionRef)
+    public void Ended(string status, string summary, string? sessionRef)
     {
-        EndedBy = outcome;
-        EndedAction = action;
+        EndedStatus = status;
+        EndedSummary = summary;
         SessionRef = sessionRef;
     }
 
@@ -462,8 +660,18 @@ internal sealed class BrowserTaskState
         _typed.Add(new TypedField(elementKey, label, value, secret, page));
     }
 
-    /// <summary>Forgets typed values: after a navigation, or once an approved click has sent them.</summary>
-    public void ClearTyped() => _typed.Clear();
+    /// <summary>Forgets typed values (and the filled credential): after a navigation, or once a click has sent them.</summary>
+    public void ClearTyped()
+    {
+        _typed.Clear();
+        _credentialPage = null;
+    }
+
+    /// <summary>Notes that a credential field was filled on the page at <paramref name="url"/>.</summary>
+    public void MarkCredentialFilled(Uri url) => _credentialPage = PageKey(url);
+
+    /// <summary>True when a credential field was filled on this page and not yet sent.</summary>
+    public bool CredentialFilledOn(Uri url) => _credentialPage is not null && _credentialPage == PageKey(url);
 
     /// <summary>The fields typed on the page at <paramref name="url"/>, masked where secret.</summary>
     public IReadOnlyList<ConfirmationField> TypedFieldsOn(Uri url)

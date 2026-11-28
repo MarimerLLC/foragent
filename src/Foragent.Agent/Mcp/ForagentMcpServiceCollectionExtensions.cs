@@ -1,5 +1,7 @@
 using Foragent.Agent.Auth;
+using Foragent.Agent.Takeover;
 using Foragent.Capabilities.Confirmation;
+using Foragent.Capabilities.Takeover;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -73,6 +75,16 @@ public static class ForagentMcpServiceCollectionExtensions
         services.TryAddSingleton(sp => new HeldRunToken(
             new EphemeralDataProtectionProvider(sp.GetRequiredService<ILoggerFactory>()),
             sp.GetRequiredService<IOptions<ContextHoldOptions>>().Value.HoldTimeout + HeldRunTokenMargin));
+
+        // Browser takeover (spec §5.7 item 2): the registry serves live views
+        // at /takeover/{token} (MapForagentTakeover) and is the capabilities'
+        // ITakeoverHost. Without Takeover:PublicBaseUrl it opens nothing, so
+        // every takeover is unavailable. Replaces the capabilities' default
+        // host whichever registers first.
+        services.AddOptions<TakeoverOptions>().Bind(configuration.GetSection(TakeoverOptions.SectionName));
+        services.TryAddSingleton<TakeoverRegistry>();
+        services.RemoveAll<ITakeoverHost>();
+        services.AddSingleton<ITakeoverHost>(sp => sp.GetRequiredService<TakeoverRegistry>());
 
         // Required by TenantScopedMcpTaskStore: ASP.NET only populates the
         // ambient HttpContext when IHttpContextAccessor is registered. Without

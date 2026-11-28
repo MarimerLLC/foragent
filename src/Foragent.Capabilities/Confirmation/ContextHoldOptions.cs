@@ -28,7 +28,7 @@ public sealed class ContextHoldOptions
 /// Counts held contexts against <see cref="ContextHoldOptions.MaxHeldContexts"/>.
 /// Non-blocking: a full pod refuses the hold rather than queueing it, so a
 /// burst of confirmations can't pin every browser context. Shared with
-/// step 12's takeover.
+/// the takeover gate.
 /// </summary>
 public sealed class ContextHoldGate
 {

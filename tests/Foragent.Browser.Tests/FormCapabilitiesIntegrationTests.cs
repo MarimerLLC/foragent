@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using RockBot.Host;
 using Xunit;
 
@@ -56,7 +57,8 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
 
         var (learnInput, learnError) = LearnFormSchemaInput.Create($"{server.BaseUrl}/contact", ["127.0.0.1"]);
         Assert.Null(learnError);
-        var learnOutcome = await learn.ExecuteAsync(learnInput!, NullTaskInteraction.Instance, CancellationToken.None);
+        var learnOutcome = await learn.ExecuteAsync(
+            learnInput!, AnonymousCallerContext.Instance, NullTaskInteraction.Instance, CancellationToken.None);
 
         Assert.False(learnOutcome.IsError, learnOutcome.Error);
         Assert.Equal("done", learnOutcome.Value!.Status);
@@ -108,18 +110,20 @@ public class FormCapabilitiesIntegrationTests(TestPageServerFixture fixture)
             new NoCredentialBroker(),
             enricher,
             skills,
+            new InMemoryStorageStateStore(Options.Create(new StorageStateOptions())),
             NullLogger<LearnFormSchemaCapability>.Instance);
     }
 
     private ExecuteFormBatchCapability BuildExecute(InMemorySkillStore skills)
     {
-        var (gate, store) = BrowserTestConfirmation.Create();
+        var (gate, store, _, saved) = BrowserTestConfirmation.CreateAll();
         return new(
             fixture.Factory,
             new NoCredentialBroker(),
             skills,
             gate,
             store,
+            saved,
             NullLogger<ExecuteFormBatchCapability>.Instance);
     }
 

@@ -53,7 +53,7 @@ services:
     # rockbot-init pattern. Subsequent boots skip the mkdir+chown if already set.
     image: busybox:latest
     user: root
-    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log && chmod -R 777 /data/foragent"]
+    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log /data/foragent/sessions /data/foragent/keys && chmod -R 777 /data/foragent"]
     volumes:
       - foragent-data:/data/foragent
 
@@ -88,6 +88,20 @@ services:
       ForagentMemory__SkillsPath: /data/foragent/skills
       ForagentMemory__MemoryPath: /data/foragent/memory
       ForagentMemory__ToolCallLogPath: /data/foragent/tool-call-log
+      # Saved browser sessions (spec §6.5): one encrypted file per tenant and
+      # credential id, so a signed-in session survives a restart. The Data
+      # Protection key ring sits on the same volume and is not encrypted at
+      # rest, so the files are only as safe as the volume (step 13 moves
+      # sessions to Kubernetes Secrets).
+      ForagentSessions__Path: /data/foragent/sessions
+      ForagentSessions__KeysPath: /data/foragent/keys
+      # Browser takeover (spec §5.7 item 2): links to the live view are
+      # {PublicBaseUrl}/takeover/{token}, so this must be an address the
+      # human's own browser reaches. localhost:5210 works from this machine.
+      # To take over from a phone or another machine, expose Foragent over
+      # Tailscale (or an ingress with WebSocket upgrade) and set this to that
+      # https URL; spec §7.2. Unset means takeover is unavailable.
+      Takeover__PublicBaseUrl: ${FORAGENT_TAKEOVER_PUBLIC_BASE_URL:-http://localhost:5210}
       # Daily dream pass to consolidate accumulated skills + memory. Disabled
       # by default in appsettings.json so `dotnet run` smoke tests don't burn
       # tokens; opt-in here because the compose harness is the "full operating

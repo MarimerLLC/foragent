@@ -452,5 +452,186 @@ internal sealed class PlaywrightBrowserAgentPage(
         }
         """;
 
+    public async Task<ILiveView> OpenLiveViewAsync(
+        Func<LiveViewFrame, Task> onFrame, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await PlaywrightLiveView.StartAsync(page, onFrame);
+    }
+
     public ValueTask DisposeAsync() => new(page.CloseAsync());
+}
+
+/// <summary>
+/// A CDP screencast of one page plus input through Playwright's mouse and
+/// keyboard. Input goes through the page itself, so the context's allowlist
+/// route handler still applies to anything the human navigates to.
+/// </summary>
+internal sealed class PlaywrightLiveView : ILiveView
+{
+    private readonly IPage _page;
+    private readonly ICDPSession _cdp;
+    private readonly ICDPSessionEvent _frames;
+    private readonly Func<LiveViewFrame, Task> _onFrame;
+    private int _disposed;
+
+    private PlaywrightLiveView(IPage page, ICDPSession cdp, Func<LiveViewFrame, Task> onFrame)
+    {
+        _page = page;
+        _cdp = cdp;
+        _onFrame = onFrame;
+        _frames = cdp.Event("Page.screencastFrame");
+        _frames.OnEvent += OnFrame;
+    }
+
+    public static async Task<PlaywrightLiveView> StartAsync(IPage page, Func<LiveViewFrame, Task> onFrame)
+    {
+        var cdp = await page.Context.NewCDPSessionAsync(page);
+        var view = new PlaywrightLiveView(page, cdp, onFrame);
+        try
+        {
+            await cdp.SendAsync("Page.startScreencast", new Dictionary<string, object>
+            {
+                ["format"] = "jpeg",
+                ["quality"] = 70,
+                ["maxWidth"] = 1280,
+                ["maxHeight"] = 800,
+            });
+        }
+        catch
+        {
+            await view.DisposeAsync();
+            throw;
+        }
+        return view;
+    }
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    private void OnFrame(object? sender, JsonElement? payload)
+    {
+        if (payload is { } frame && !IsDisposed)
+            _ = HandleFrameAsync(frame.Clone());
+    }
+
+    private async Task HandleFrameAsync(JsonElement frame)
+    {
+        int? sessionId = null;
+        try
+        {
+            sessionId = frame.GetProperty("sessionId").GetInt32();
+            var jpeg = Convert.FromBase64String(frame.GetProperty("data").GetString() ?? "");
+            var meta = frame.GetProperty("metadata");
+            var width = (int)Math.Round(meta.GetProperty("deviceWidth").GetDouble());
+            var height = (int)Math.Round(meta.GetProperty("deviceHeight").GetDouble());
+            await _onFrame(new LiveViewFrame(jpeg, width, height));
+        }
+        catch
+        {
+            // A frame that can't be decoded or delivered is skipped; the next
+            // one replaces it anyway.
+        }
+        finally
+        {
+            // Acknowledge after delivery: Chromium sends the next frame only
+            // then, so a slow viewer slows the stream instead of queueing it.
+            if (sessionId is { } id && !IsDisposed)
+            {
+                try
+                {
+                    await _cdp.SendAsync("Page.screencastFrameAck", new Dictionary<string, object> { ["sessionId"] = id });
+                }
+                catch
+                {
+                    // The page or session closed meanwhile.
+                }
+            }
+        }
+    }
+
+    public async Task MouseAsync(LiveMouseEvent mouse, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed(cancellationToken);
+        var x = (float)mouse.X;
+        var y = (float)mouse.Y;
+        var button = ParseButton(mouse.Button);
+        var clicks = Math.Clamp(mouse.ClickCount, 1, 3);
+        switch (mouse.Action)
+        {
+            case LiveMouseAction.Move:
+                await _page.Mouse.MoveAsync(x, y);
+                break;
+            case LiveMouseAction.Down:
+                await _page.Mouse.MoveAsync(x, y);
+                await _page.Mouse.DownAsync(new MouseDownOptions { Button = button, ClickCount = clicks });
+                break;
+            case LiveMouseAction.Up:
+                await _page.Mouse.MoveAsync(x, y);
+                await _page.Mouse.UpAsync(new MouseUpOptions { Button = button, ClickCount = clicks });
+                break;
+            case LiveMouseAction.Click:
+                await _page.Mouse.ClickAsync(x, y, new MouseClickOptions { Button = button, ClickCount = clicks });
+                break;
+        }
+    }
+
+    public Task WheelAsync(double deltaX, double deltaY, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed(cancellationToken);
+        return _page.Mouse.WheelAsync((float)deltaX, (float)deltaY);
+    }
+
+    public Task KeyAsync(LiveKeyEvent key, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed(cancellationToken);
+        if (string.IsNullOrEmpty(key.Key))
+            return Task.CompletedTask;
+        return key.Action switch
+        {
+            LiveKeyAction.Down => _page.Keyboard.DownAsync(key.Key),
+            LiveKeyAction.Up => _page.Keyboard.UpAsync(key.Key),
+            _ => _page.Keyboard.PressAsync(key.Key),
+        };
+    }
+
+    public Task InsertTextAsync(string text, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed(cancellationToken);
+        return string.IsNullOrEmpty(text) ? Task.CompletedTask : _page.Keyboard.InsertTextAsync(text);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        _frames.OnEvent -= OnFrame;
+        try
+        {
+            await _cdp.SendAsync("Page.stopScreencast");
+        }
+        catch
+        {
+            // The page may already be closed.
+        }
+        try
+        {
+            await _cdp.DetachAsync();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ThrowIfDisposed(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+    }
+
+    private static MouseButton ParseButton(string? button) => button?.ToLowerInvariant() switch
+    {
+        "right" => MouseButton.Right,
+        "middle" => MouseButton.Middle,
+        _ => MouseButton.Left,
+    };
 }

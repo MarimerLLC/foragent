@@ -157,6 +157,15 @@ public interface IBrowserAgentPage : IAsyncDisposable
     /// confirmation. Reads the DOM only; never acts.
     /// </summary>
     Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Starts a live view of this page for a human takeover (spec §5.7 item 2):
+    /// <paramref name="onFrame"/> receives each JPEG frame, and the returned
+    /// <see cref="ILiveView"/> forwards mouse and keyboard input. A frame is
+    /// acknowledged only after <paramref name="onFrame"/> returns, so a slow
+    /// viewer gets fewer frames rather than a backlog. Dispose the view to stop.
+    /// </summary>
+    Task<ILiveView> OpenLiveViewAsync(Func<LiveViewFrame, Task> onFrame, CancellationToken cancellationToken = default);
 }
 
 /// <summary>

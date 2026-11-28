@@ -89,13 +89,16 @@ internal sealed class ForagentTools(
         "fill and submit forms, post content. Foragent plans and drives the browser itself; you describe WHAT to do, " +
         "not how. 'allowedHosts' is REQUIRED and bounds every navigation (spec §7.1): list only the hosts the task " +
         "needs (\"example.com\", \"*.example.com\"); use [\"*\"] only when any host is genuinely acceptable. " +
-        "Never put passwords or secrets in 'intent' — pass a 'credentialId' from the foragent://credentials resource. " +
+        "Never put passwords or secrets in 'intent' — pass a 'credentialId' from the foragent://credentials resource: " +
+        "Foragent signs in with it itself and reuses the signed-in session on later calls with the same id. " +
         "Runs take tens of seconds to minutes. Before anything consequential (posting, sending, submitting, deleting) " +
         "Foragent asks the human to confirm, showing the exact values: call it as an MCP task or from a client that " +
-        "supports elicitation, or that step is not done. Returns status (done | failed | incomplete | rejected | " +
-        "suspended), a summary, an optional result value (ask for JSON in the intent if you want structured data), " +
-        "the step count and the URLs visited. 'rejected' means the human declined or couldn't be asked; 'suspended' " +
-        "means nobody answered in time: call again with the returned sessionRef to resume.")]
+        "supports elicitation, or that step is not done. For a captcha, 2FA prompt or login it can't do, Foragent " +
+        "offers the human a link to take over its browser (URL-mode elicitation; the human finishes the step there). " +
+        "Returns status (done | failed | incomplete | rejected | suspended), a summary, an optional result value (ask " +
+        "for JSON in the intent if you want structured data), the step count and the URLs visited. 'rejected' means " +
+        "the human declined or couldn't be asked; 'suspended' means nobody answered in time: call again with the " +
+        "returned sessionRef to resume.")]
     public async Task<CallToolResult> BrowserTaskAsync(
         RequestContext<CallToolRequestParams> request,
         IProgress<ProgressNotificationValue> progress,
@@ -146,7 +149,9 @@ internal sealed class ForagentTools(
         "Open a web form and learn its structure — fields, types, options, validation and dependencies — WITHOUT " +
         "submitting anything. The schema is saved as a reusable skill and returned for review. Step 1 of " +
         "learn → review → execute: show the schema to whoever owns the data, then call execute_form_batch with " +
-        "the returned skillName as schemaRef. 'url' and 'allowedHosts' are required.")]
+        "the returned skillName as schemaRef. 'url' and 'allowedHosts' are required. For a form behind a login, " +
+        "sign in first with browser_task using the same 'credentialId': this tool reuses that saved session but " +
+        "never logs in itself.")]
     public async Task<CallToolResult> LearnFormSchemaAsync(
         RequestContext<CallToolRequestParams> request,
         IProgress<ProgressNotificationValue> progress,
@@ -170,7 +175,7 @@ internal sealed class ForagentTools(
             caller.CallerId, LogSafe.Url(input.Url), input.Allowlist.Patterns, input.CredentialId ?? "(none)");
 
         var outcome = await learnFormSchema.ExecuteAsync(
-            input, new McpTaskInteraction(ProgressFor(request, progress)), cancellationToken);
+            input, caller, new McpTaskInteraction(ProgressFor(request, progress)), cancellationToken);
         return ToResult(outcome);
     }
 
@@ -191,7 +196,9 @@ internal sealed class ForagentTools(
         "partial batch shows exactly which rows were submitted. Submissions are real and usually irreversible, so " +
         "Foragent first asks the human to confirm the batch once (form, first row's values, row count): call it as " +
         "an MCP task or from a client that supports elicitation. Status 'rejected' (declined, or nobody could be " +
-        "asked) or 'suspended' (nobody answered in time; call again with sessionRef) means no row was submitted.")]
+        "asked) or 'suspended' (nobody answered in time; call again with sessionRef) means no row was submitted. " +
+        "For a form behind a login, sign in first with browser_task using the same 'credentialId': this tool " +
+        "reuses that saved session but never logs in itself.")]
     public async Task<CallToolResult> ExecuteFormBatchAsync(
         RequestContext<CallToolRequestParams> request,
         IProgress<ProgressNotificationValue> progress,
@@ -266,8 +273,10 @@ internal sealed class ForagentTools(
         CancellationToken cancellationToken)
     {
         var canElicit = McpCallMode.ClientCanElicit(request);
+        var canElicitUrl = McpCallMode.ClientCanElicitUrl(request);
         if (McpCallMode.IsTask(request))
-            return await run(services, McpTaskInteraction.ForTask(progress, request.Server, canElicit, logger), cancellationToken);
+            return await run(services,
+                McpTaskInteraction.ForTask(progress, request.Server, canElicit, canElicitUrl, logger), cancellationToken);
 
         if (!canElicit || !request.Server.IsMrtrSupported)
             return await run(services, new McpTaskInteraction(ProgressFor(request, progress)), cancellationToken);
@@ -281,8 +290,8 @@ internal sealed class ForagentTools(
             {
                 // The request's scope ends with the request; the run gets its own.
                 await using var scope = scopeFactory.CreateAsyncScope();
-                return await run(scope.ServiceProvider, McpTaskInteraction.ForHeldRun(h), ct);
-            });
+                return await run(scope.ServiceProvider, McpTaskInteraction.ForHeldRun(h, canElicitUrl, logger), ct);
+            }, request.Server);
         }
         else
         {
@@ -295,14 +304,14 @@ internal sealed class ForagentTools(
             }
             // One request at a time: a duplicate retry must not steal the
             // run's next question or cancel it on the owner's behalf.
-            if (found.TryAttach(ProgressFor(request, progress)) is not { } attached)
+            if (found.TryAttach(ProgressFor(request, progress), request.Server) is not { } attached)
             {
                 logger.LogInformation("{Tool}: a second request for a run that already has one waiting; refused", tool);
                 return Error(HeldRunBusyError);
             }
             held = found;
             owner = attached;
-            held.Deliver(ticket.Round, ReadAnswer(request.Params.InputResponses));
+            held.Deliver(ticket.Round, ReadAnswer(request.Params.InputResponses, held.WaitingKey(ticket.Round)));
         }
 
         return await AwaitNextEventAsync(held, owner, cancellationToken);
@@ -358,7 +367,7 @@ internal sealed class ForagentTools(
                         throw new InputRequiredException(
                             new Dictionary<string, InputRequest>
                             {
-                                [ConfirmationElicitation.DecisionKey] = InputRequest.ForElicitation(ask.Params)
+                                [ask.Key] = InputRequest.ForElicitation(ask.Params)
                             },
                             heldRunToken.Protect(new HeldRunTicket(held.RunId, held.TenantId, held.ArgsHash, ask.Round)));
                     case NeedsInput:
@@ -377,9 +386,9 @@ internal sealed class ForagentTools(
         }
     }
 
-    private static ElicitResult? ReadAnswer(IDictionary<string, InputResponse>? responses)
+    private static ElicitResult? ReadAnswer(IDictionary<string, InputResponse>? responses, string? key)
     {
-        if (responses is null || !responses.TryGetValue(ConfirmationElicitation.DecisionKey, out var response))
+        if (key is null || responses is null || !responses.TryGetValue(key, out var response))
             return null;
         try
         {

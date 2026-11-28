@@ -26,6 +26,7 @@ public sealed class ExecuteFormBatchCapability(
     ISkillStore skillStore,
     ConfirmationGate confirmationGate,
     ISessionStateStore sessionStates,
+    IStorageStateStore savedSessions,
     ILogger<ExecuteFormBatchCapability> logger)
 {
     public const string ToolName = "execute_form_batch";
@@ -55,6 +56,12 @@ public sealed class ExecuteFormBatchCapability(
                 return Fail($"Credential '{ex.CredentialId}' is not configured.");
             }
         }
+
+        // Reuse the session an earlier browser_task signed in with (spec §6.5):
+        // read-only — this tool never logs in or hands over the browser.
+        // A sessionRef is newer, so it wins.
+        if (storageState is null && input.CredentialId is not null)
+            storageState = await SavedSessionLoader.TryLoadAsync(savedSessions, caller, input.CredentialId, logger, ct);
 
         FormSchema schema;
         try
@@ -190,7 +197,7 @@ public sealed class ExecuteFormBatchCapability(
 
     private static FormBatchResult BuildNotConfirmed(ExecuteFormBatchInput input, ConfirmationDecision decision)
     {
-        var (status, summary) = BrowserTask.BrowserTaskCapability.DescribeEnded(decision.Outcome, "Submit form");
+        var (status, summary) = EndedWork.Confirmation(decision.Outcome, "Submit form");
         return new FormBatchResult(
             Status: status,
             Mode: input.Mode == ExecuteFormBatchMode.Continue ? "continue" : "abort-on-first",

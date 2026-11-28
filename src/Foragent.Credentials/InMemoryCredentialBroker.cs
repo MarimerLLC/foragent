@@ -38,8 +38,12 @@ public sealed class InMemoryCredentialBroker(
         return Task.FromResult(CredentialReference.FromText(
             credentialId,
             entry.Kind,
-            entry.Values));
+            entry.Values,
+            [.. entry.Hosts.SelectMany(SplitHosts)]));
     }
+
+    private static IEnumerable<string> SplitHosts(string hosts) =>
+        hosts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     /// <summary>
     /// An entry with no non-empty value isn't a usable credential. Config
@@ -61,4 +65,10 @@ public sealed class InMemoryCredentialEntry
 {
     public string Kind { get; init; } = "username-password";
     public Dictionary<string, string> Values { get; init; } = new();
+
+    /// <summary>
+    /// Host patterns the credential may be typed into (<c>Credentials:{id}:Hosts</c>,
+    /// comma-separated or an array). See <see cref="CredentialReference.AllowedHosts"/>.
+    /// </summary>
+    public List<string> Hosts { get; init; } = [];
 }

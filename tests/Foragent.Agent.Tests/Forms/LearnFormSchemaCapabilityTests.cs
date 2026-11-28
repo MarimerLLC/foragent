@@ -95,11 +95,12 @@ public class LearnFormSchemaCapabilityTests
         string url,
         string[] allowedHosts,
         string? credentialId = null,
-        ITaskInteraction? interaction = null)
+        ITaskInteraction? interaction = null,
+        ICallerContext? caller = null)
     {
         var (input, error) = LearnFormSchemaInput.Create(url, allowedHosts, credentialId: credentialId);
         Assert.Null(error);
-        return cap.ExecuteAsync(input!, interaction ?? NullTaskInteraction.Instance, CancellationToken.None);
+        return cap.ExecuteAsync(input!, caller ?? TestCaller.Default, interaction ?? NullTaskInteraction.Instance, CancellationToken.None);
     }
 
     internal static FormScan SampleScan() => new(
@@ -118,7 +119,8 @@ public class LearnFormSchemaCapabilityTests
                 MaxLength: 1000, Options: null, Selector: "textarea[name=\"message\"]")
         ]);
 
-    private static (LearnFormSchemaCapability Capability, StubBrowserSessionFactory Factory, FakeSkillStore Skills) Build()
+    internal static (LearnFormSchemaCapability Capability, StubBrowserSessionFactory Factory, FakeSkillStore Skills) Build(
+        IStorageStateStore? savedSessions = null, ICredentialBroker? credentials = null)
     {
         var factory = new StubBrowserSessionFactory();
         var skills = new FakeSkillStore();
@@ -127,12 +129,12 @@ public class LearnFormSchemaCapabilityTests
         // sample forms that include a select.
         var chat = new StubChatClient((_, _) => Task.FromResult(new ChatResponse([])));
         var enricher = new FormSchemaEnricher(chat, NullLogger<FormSchemaEnricher>.Instance);
-        var broker = new ThrowingCredentialBroker();
         var cap = new LearnFormSchemaCapability(
             factory,
-            broker,
+            credentials ?? new ThrowingCredentialBroker(),
             enricher,
             skills,
+            savedSessions ?? TestStores.SavedSessions(),
             NullLogger<LearnFormSchemaCapability>.Instance);
         return (cap, factory, skills);
     }

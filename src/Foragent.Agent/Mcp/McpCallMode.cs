@@ -63,6 +63,23 @@ internal static class McpCallMode
         return rpc?.Params?["_meta"]?[MetaClientCapabilities]?["elicitation"] is JsonObject;
     }
 
+    /// <summary>
+    /// True when the client says it can answer URL-mode elicitation
+    /// (<c>elicitation.url</c>), in the session's capabilities or the
+    /// request's own <c>_meta</c>. A client that only sets an elicitation
+    /// handler advertises form mode alone (SDK 2.4), so this is opt-in:
+    /// <c>McpClientOptions.Capabilities.Elicitation.Url</c>.
+    /// </summary>
+    public static bool ClientCanElicitUrl(RequestContext<CallToolRequestParams> request)
+    {
+        if (request.Server?.ClientCapabilities?.Elicitation?.Url is not null)
+            return true;
+        var rpc = request.JsonRpcRequest;
+        if (rpc?.Context?.ClientCapabilities?.Elicitation?.Url is not null)
+            return true;
+        return rpc?.Params?["_meta"]?[MetaClientCapabilities]?["elicitation"]?["url"] is JsonObject;
+    }
+
     /// <summary>True when the Tasks extension runs this call as a task.</summary>
     public static bool IsTask(RequestContext<CallToolRequestParams> request)
     {

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Threading.Channels;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 
 namespace Foragent.Agent.Mcp;
 
@@ -60,11 +61,12 @@ internal sealed class HeldRunRegistry : IDisposable
         string tenantId,
         string argsHash,
         ProgressSender progress,
-        Func<HeldRun, CancellationToken, Task<CallToolResult>> body)
+        Func<HeldRun, CancellationToken, Task<CallToolResult>> body,
+        McpServer? server = null)
     {
         Prune();
         var run = new HeldRun(NewId(), tenantId, argsHash);
-        var owner = run.TryAttach(progress)!;
+        var owner = run.TryAttach(progress, server)!;
         _runs[run.RunId] = run;
         _ = Task.Run(() => RunBodyAsync(run, body), CancellationToken.None);
         return (run, owner);
@@ -129,8 +131,11 @@ internal sealed class HeldRunRegistry : IDisposable
 /// <summary>An event a parked run sends to whichever request is attached to it.</summary>
 internal abstract record RunEvent;
 
-/// <summary>The run needs the human's answer to question <paramref name="Round"/>.</summary>
-internal sealed record NeedsInput(int Round, ElicitRequestParams Params) : RunEvent;
+/// <summary>
+/// The run needs the human's answer to question <paramref name="Round"/>,
+/// sent under MRTR input key <paramref name="Key"/>.
+/// </summary>
+internal sealed record NeedsInput(int Round, string Key, ElicitRequestParams Params) : RunEvent;
 
 /// <summary>The run finished; <paramref name="Result"/> is the tool result.</summary>
 internal sealed record Completed(CallToolResult Result) : RunEvent;
@@ -147,6 +152,7 @@ internal sealed class HeldRun
     private Pending? _pending;
     private int _round;
     private ProgressSender? _sink;
+    private McpServer? _server;
     private object? _owner;
 
     public HeldRun(string runId, string tenantId, string argsHash)
@@ -178,15 +184,15 @@ internal sealed class HeldRun
     /// answer (null when the retry carried none). Cancelled by
     /// <paramref name="ct"/> (the hold timeout) or the run's own cancellation.
     /// </summary>
-    public async Task<ElicitResult?> RequestInputAsync(ElicitRequestParams question, CancellationToken ct)
+    public async Task<ElicitResult?> RequestInputAsync(string key, ElicitRequestParams question, CancellationToken ct)
     {
         Pending pending;
         lock (_gate)
         {
-            pending = new Pending(++_round);
+            pending = new Pending(++_round, key);
             _pending = pending;
         }
-        _events.Writer.TryWrite(new NeedsInput(pending.Round, question));
+        _events.Writer.TryWrite(new NeedsInput(pending.Round, key, question));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
         using var registration = linked.Token.Register(() => pending.Answer.TrySetCanceled(linked.Token));
         try
@@ -209,6 +215,12 @@ internal sealed class HeldRun
         lock (_gate) return _pending?.Round == round;
     }
 
+    /// <summary>The input key of question <paramref name="round"/>, while the run is waiting on it.</summary>
+    public string? WaitingKey(int round)
+    {
+        lock (_gate) return _pending?.Round == round ? _pending.Key : null;
+    }
+
     /// <summary>Delivers the answer to question <paramref name="round"/>; false when it is no longer asked.</summary>
     public bool Deliver(int round, ElicitResult? answer)
     {
@@ -225,7 +237,7 @@ internal sealed class HeldRun
     /// request is already attached: one request at a time reads the run's
     /// events, and only the owner may detach or cancel it.
     /// </summary>
-    public object? TryAttach(ProgressSender sink)
+    public object? TryAttach(ProgressSender sink, McpServer? server = null)
     {
         lock (_gate)
         {
@@ -233,6 +245,7 @@ internal sealed class HeldRun
                 return null;
             _owner = new object();
             _sink = sink;
+            _server = server;
             ExpiresAt = DateTimeOffset.MaxValue;
             return _owner;
         }
@@ -256,6 +269,7 @@ internal sealed class HeldRun
                 return;
             _owner = null;
             _sink = null;
+            _server = null;
             ExpiresAt = expiresAt;
         }
     }
@@ -282,9 +296,21 @@ internal sealed class HeldRun
         return sink?.Invoke(value, cancellationToken) ?? Task.CompletedTask;
     }
 
-    private sealed class Pending(int round)
+    /// <summary>
+    /// The attached request's server, for a notification that belongs to the
+    /// request in flight (<c>notifications/elicitation/complete</c>); null
+    /// between rounds.
+    /// </summary>
+    public McpServer? AttachedServer
+    {
+        get { lock (_gate) return _server; }
+    }
+
+    private sealed class Pending(int round, string key)
     {
         public int Round { get; } = round;
+
+        public string Key { get; } = key;
 
         public TaskCompletionSource<ElicitResult?> Answer { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

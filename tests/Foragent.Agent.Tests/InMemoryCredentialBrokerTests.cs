@@ -37,6 +37,25 @@ public class InMemoryCredentialBrokerTests
     }
 
     [Fact]
+    public async Task Hosts_BindFromACommaSeparatedValue_OrAnArray()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Credentials:comma:Values:password"] = "p1",
+            ["Credentials:comma:Hosts"] = "a.example, *.b.example",
+            ["Credentials:array:Values:password"] = "p2",
+            ["Credentials:array:Hosts:0"] = "c.example",
+            ["Credentials:array:Hosts:1"] = "d.example",
+            ["Credentials:none:Values:password"] = "p3",
+        }).Build();
+        var broker = new ServiceCollection().AddForagentCredentials(configuration)
+            .BuildServiceProvider().GetRequiredService<ICredentialBroker>();
+
+        Assert.Equal(["a.example", "*.b.example"], (await broker.ResolveAsync("comma")).AllowedHosts);
+        Assert.Equal(["c.example", "d.example"], (await broker.ResolveAsync("array")).AllowedHosts);
+        Assert.Empty((await broker.ResolveAsync("none")).AllowedHosts);
+    }
+    [Fact]
     public async Task Throws_WhenCredentialMissing()
     {
         var broker = new InMemoryCredentialBroker(Monitor(Options.Create(new InMemoryCredentialBrokerOptions())));

@@ -159,7 +159,7 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
             memory,
             NullLogger<BrowserTaskPriming>.Instance);
 
-        var (gate, store) = BrowserTestConfirmation.Create();
+        var (gate, store, takeover, saved) = BrowserTestConfirmation.CreateAll();
         return new BrowserTaskCapability(
             fixture.Factory,
             chatClient,
@@ -167,7 +167,9 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
             priming,
             skillStore,
             gate,
+            takeover,
             store,
+            saved,
             NullLogger<BrowserTaskCapability>.Instance);
     }
 

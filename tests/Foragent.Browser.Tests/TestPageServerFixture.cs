@@ -22,7 +22,12 @@ public sealed class TestPageServerFixture : IAsyncLifetime
     private WebApplication? _app;
     private PlaywrightBrowserHost? _browserHost;
 
+    private int _blockedHits;
+
     public IBrowserSessionFactory Factory { get; private set; } = null!;
+
+    /// <summary>Requests that reached <c>/blocked</c>; the live-view test's allowlist must keep this at zero.</summary>
+    public int BlockedHits => Volatile.Read(ref _blockedHits);
     public string BaseUrl { get; private set; } = null!;
 
     public async Task InitializeAsync()
@@ -80,6 +85,30 @@ public sealed class TestPageServerFixture : IAsyncLifetime
             $"<html><head><title>echo</title></head><body><p id=\"cookie\">{ctx.Request.Cookies["foragent-session"] ?? "none"}</p></body></html>",
             "text/html"));
 
+        // Step 12: a page for the live view — a button and a link at fixed
+        // positions, a focused input, and a ticker so the screencast keeps
+        // producing frames.
+        _app.MapGet("/liveview", () => Results.Content(
+            """
+            <!doctype html><html><head><title>live</title>
+            <style>body{margin:0} #btn{position:absolute;left:0;top:0;width:200px;height:100px}
+            #off{position:absolute;left:0;top:200px;display:block;width:200px;height:50px}
+            #box{position:absolute;left:300px;top:0;width:200px}</style></head><body>
+              <button id="btn" onclick="document.title='clicked'">Press</button>
+              <input id="box" autofocus oninput="document.title='typed:'+this.value"
+                     onkeydown="if(event.key==='Enter')document.title='enter:'+this.value">
+              <a id="off" href="/blocked">Off the list</a>
+              <p id="tick" style="position:absolute;top:300px">0</p>
+              <script>let n=0;setInterval(()=>{document.getElementById('tick').textContent=String(++n)},40);</script>
+            </body></html>
+            """, "text/html"));
+
+        _app.MapGet("/blocked", () =>
+        {
+            Interlocked.Increment(ref _blockedHits);
+            return Results.Content("<html><head><title>blocked</title></head></html>", "text/html");
+        });
+
         await _app.StartAsync();
         var server = _app.Services.GetRequiredService<IServer>();
         var addresses = server.Features.Get<IServerAddressesFeature>()!.Addresses;
@@ -97,6 +126,9 @@ public sealed class TestPageServerFixture : IAsyncLifetime
     }
 
     public Uri Url(string path) => new($"{BaseUrl}{path}");
+
+    /// <summary>The shared Chromium, for tests that play a human with raw Playwright.</summary>
+    internal Microsoft.Playwright.IBrowser RawBrowser => _browserHost!.Browser;
 
     private static void EnsureChromiumInstalled()
     {

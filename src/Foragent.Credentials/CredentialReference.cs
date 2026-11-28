@@ -30,11 +30,13 @@ public sealed class CredentialReference
     public CredentialReference(
         string id,
         string kind,
-        IReadOnlyDictionary<string, ReadOnlyMemory<byte>> values)
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>> values,
+        IReadOnlyList<string>? allowedHosts = null)
     {
         Id = id;
         Kind = kind;
         Values = values;
+        AllowedHosts = allowedHosts ?? [];
     }
 
     /// <summary>
@@ -46,13 +48,22 @@ public sealed class CredentialReference
     public static CredentialReference FromText(
         string id,
         string kind,
-        IReadOnlyDictionary<string, string> values)
+        IReadOnlyDictionary<string, string> values,
+        IReadOnlyList<string>? allowedHosts = null)
     {
         var encoded = new Dictionary<string, ReadOnlyMemory<byte>>(values.Count, StringComparer.Ordinal);
         foreach (var kvp in values)
             encoded[kvp.Key] = Encoding.UTF8.GetBytes(kvp.Value);
-        return new CredentialReference(id, kind, encoded);
+        return new CredentialReference(id, kind, encoded, allowedHosts);
     }
+
+    /// <summary>
+    /// Host patterns (<c>example.com</c>, <c>*.example.com</c>) this credential
+    /// may be typed into. Empty means "the task's allowlist", which must then
+    /// not be <c>*</c>. Not secret: ids and hosts are configuration, not
+    /// credential material.
+    /// </summary>
+    public IReadOnlyList<string> AllowedHosts { get; }
 
     /// <summary>The opaque identifier the caller passed as <c>credentialId</c>.</summary>
     public string Id { get; }

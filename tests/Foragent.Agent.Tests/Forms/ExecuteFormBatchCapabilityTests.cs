@@ -376,17 +376,19 @@ public class ExecuteFormBatchCapabilityTests
     internal static (ExecuteFormBatchCapability Capability, StubBrowserSessionFactory Factory, FakeSkillStore Skills,
         Capabilities.Confirmation.InMemorySessionStateStore Store) BuildWithConfirmation(
         (Capabilities.Confirmation.ConfirmationGate Gate, Capabilities.Confirmation.ContextHoldGate Holds,
-            Capabilities.Confirmation.InMemorySessionStateStore Store) confirmation)
+            Capabilities.Confirmation.InMemorySessionStateStore Store) confirmation,
+        IStorageStateStore? savedSessions = null,
+        ICredentialBroker? broker = null)
     {
         var factory = new StubBrowserSessionFactory();
         var skills = new FakeSkillStore();
-        var broker = new ThrowingCredentialBroker();
         var cap = new ExecuteFormBatchCapability(
             factory,
-            broker,
+            broker ?? new ThrowingCredentialBroker(),
             skills,
             confirmation.Gate,
             confirmation.Store,
+            savedSessions ?? TestStores.SavedSessions(),
             NullLogger<ExecuteFormBatchCapability>.Instance);
         return (cap, factory, skills, confirmation.Store);
     }
