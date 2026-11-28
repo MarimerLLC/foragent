@@ -273,9 +273,10 @@ internal sealed class ForagentTools(
 
         var argsHash = HeldRunToken.ArgumentHash(tool, request.Params?.Arguments);
         HeldRun held;
+        object owner;
         if (request.Params?.RequestState is not { } state)
         {
-            held = heldRuns.Start(caller.TenantId, argsHash, progress, async (h, ct) =>
+            (held, owner) = heldRuns.Start(caller.TenantId, argsHash, progress, async (h, ct) =>
             {
                 // The request's scope ends with the request; the run gets its own.
                 await using var scope = scopeFactory.CreateAsyncScope();
@@ -291,17 +292,32 @@ internal sealed class ForagentTools(
                 logger.LogInformation("{Tool}: request state was invalid, expired or for another call; nothing done", tool);
                 return Error(UnknownHeldRunError);
             }
+            // One request at a time: a duplicate retry must not steal the
+            // run's next question or cancel it on the owner's behalf.
+            if (found.TryAttach(progress) is not { } attached)
+            {
+                logger.LogInformation("{Tool}: a second request for a run that already has one waiting; refused", tool);
+                return Error(HeldRunBusyError);
+            }
             held = found;
-            held.Attach(progress);
+            owner = attached;
             held.Deliver(ticket.Round, ReadAnswer(request.Params.InputResponses));
         }
 
-        return await AwaitNextEventAsync(held, cancellationToken);
+        return await AwaitNextEventAsync(held, owner, cancellationToken);
     }
 
-    private async Task<CallToolResult> AwaitNextEventAsync(HeldRun held, CancellationToken cancellationToken)
+    /// <summary>The answer for a retry while another request for the same run is still waiting.</summary>
+    public const string HeldRunBusyError =
+        "Another request is already waiting on this run. Wait for its answer, or start again.";
+
+    private async Task<CallToolResult> AwaitNextEventAsync(HeldRun held, object owner, CancellationToken cancellationToken)
     {
-        var registration = cancellationToken.Register(static h => ((HeldRun)h!).Cancel(), held);
+        var registration = cancellationToken.Register(() =>
+        {
+            if (held.IsOwnedBy(owner))
+                held.Cancel();
+        });
         try
         {
             while (true)
@@ -316,8 +332,11 @@ internal sealed class ForagentTools(
                     // Cancel explicitly: the read's own cancellation callback can
                     // run this catch (and the finally that disposes the
                     // registration below) before the registration fires.
-                    held.Cancel();
-                    heldRuns.Remove(held);
+                    if (held.IsOwnedBy(owner))
+                    {
+                        held.Cancel();
+                        heldRuns.Remove(held);
+                    }
                     throw;
                 }
 
@@ -326,7 +345,7 @@ internal sealed class ForagentTools(
                     case NeedsInput ask when held.IsWaitingOn(ask.Round):
                         // Unlink first: the run outlives this request.
                         registration.Dispose();
-                        held.Detach(heldRuns.Now + heldRunToken.Lifetime);
+                        held.Detach(owner, heldRuns.Now + heldRunToken.Lifetime);
                         throw new InputRequiredException(
                             new Dictionary<string, InputRequest>
                             {
@@ -337,6 +356,7 @@ internal sealed class ForagentTools(
                         // A question the run already stopped waiting on.
                         continue;
                     case Completed done:
+                        held.Detach(owner, heldRuns.Now);
                         heldRuns.Remove(held);
                         return done.Result;
                 }

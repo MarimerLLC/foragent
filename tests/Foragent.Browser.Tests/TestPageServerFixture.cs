@@ -65,6 +65,7 @@ public sealed class TestPageServerFixture : IAsyncLifetime
                 <label for="pw">Password</label><input id="pw" name="pw" type="password" autocomplete="current-password">
                 <button>Post</button>
               </form>
+              <form method="get" action="/search"><input name="q" aria-label="Query"><button formmethod="post">Save</button></form>
               <a href="/plain">Home</a>
             </body></html>
             """, "text/html"));

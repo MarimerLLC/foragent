@@ -39,7 +39,7 @@ public sealed class ExecuteFormBatchCapability(
         string? storageState = null;
         if (input.SessionRef is not null)
         {
-            storageState = sessionStates.TryGet(caller.TenantId, input.SessionRef);
+            storageState = sessionStates.TryTake(caller.TenantId, input.SessionRef);
             if (storageState is null)
                 return Fail(BrowserTask.BrowserTaskCapability.UnknownSessionRefError);
         }

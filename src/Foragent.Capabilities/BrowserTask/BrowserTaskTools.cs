@@ -127,7 +127,9 @@ internal sealed class BrowserTaskTools
             return $"Rejected: '{url}' is not an absolute http(s) URL.";
         if (!_allowlist.IsAllowed(target))
             return $"Rejected: host '{target.Host}' is not on the allowlist.";
+        // A new page: pending approvals and typed values no longer describe it.
         _state.ClearApprovals();
+        _state.ClearTyped();
         await _page.NavigateAsync(target);
         _state.RecordNavigation(target);
         _logger.LogInformation("browser_task step {Step}: navigate {Url}", _state.Steps, LogSafe.Url(target));
@@ -143,7 +145,15 @@ internal sealed class BrowserTaskTools
         if (_state.BudgetExhausted) return BudgetMessage;
         _state.IncrementStep();
 
-        var element = await _page.DescribeRefAsync(@ref);
+        // Fail closed: an element that can't be inspected can't be
+        // classified, so it isn't clicked.
+        var element = await TryDescribeAsync(@ref);
+        if (element is null)
+        {
+            _state.ClearApprovals();
+            return $"Could not inspect {@ref}, so it was not clicked. Call snapshot and use a current ref.";
+        }
+
         if (ConsequentialClassifier.IsProhibited(element))
         {
             _state.ClearApprovals();
@@ -153,8 +163,9 @@ internal sealed class BrowserTaskTools
 
         // One-shot: any click consumes every approval, so a later
         // consequential click always asks again.
-        var approved = _state.TryConsumeApproval(@ref, element.Name, _page.CurrentUrl);
-        if (!approved && ConsequentialClassifier.IsConsequential(element))
+        var approved = _state.TryConsumeApproval(@ref, element, _page.CurrentUrl);
+        var consequential = ConsequentialClassifier.IsConsequential(element);
+        if (!approved && consequential)
         {
             _logger.LogInformation(
                 "browser_task step {Step}: refused unconfirmed consequential click ref={Ref}", _state.Steps, @ref);
@@ -163,6 +174,10 @@ internal sealed class BrowserTaskTools
         }
 
         await _page.ClickByRefAsync(@ref);
+        // The approved payload has been sent: a later confirmation on this
+        // page must not show those values again as about to be sent.
+        if (approved)
+            _state.ClearTyped();
         _logger.LogInformation("browser_task step {Step}: click ref={Ref}", _state.Steps, @ref);
         await ReportStepAsync($"click {@ref}");
         return $"Clicked {@ref}. Call snapshot to see the resulting page.";
@@ -180,21 +195,17 @@ internal sealed class BrowserTaskTools
         // Describe the field so a later confirmation can show what will be
         // sent under its label, masked for passwords and one-time codes. An
         // element that can't be described is masked.
-        ElementDescription? element = null;
-        try
-        {
-            element = await _page.DescribeRefAsync(@ref);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogDebug(ex, "browser_task: could not describe ref={Ref} before typing", @ref);
-        }
+        var element = await TryDescribeAsync(@ref);
 
         // The payload changed, so any pending approval no longer describes it.
         _state.ClearApprovals();
         await _page.TypeByRefAsync(@ref, text);
-        _state.RecordTyped(@ref, element is { Name.Length: > 0 } ? element.Name : @ref, text,
-            ConsequentialClassifier.IsSecretField(element), _page.CurrentUrl);
+        _state.RecordTyped(
+            element?.Path ?? $"ref:{@ref}",
+            element is { Name.Length: > 0 } ? element.Name : @ref,
+            text,
+            ConsequentialClassifier.IsSecretField(element),
+            _page.CurrentUrl);
         // Never log the value — may be a password or other sensitive content.
         _logger.LogInformation("browser_task step {Step}: type ref={Ref} ({Length} chars)",
             _state.Steps, @ref, text.Length);
@@ -232,7 +243,9 @@ internal sealed class BrowserTaskTools
         if (_state.BudgetExhausted) return BudgetMessage;
         _state.IncrementStep();
 
-        var element = await _page.DescribeRefAsync(@ref);
+        var element = await TryDescribeAsync(@ref);
+        if (element is null)
+            return $"Could not inspect {@ref}. Call snapshot and confirm with a current ref.";
         if (ConsequentialClassifier.IsProhibited(element))
             return ProhibitedMessage(element);
 
@@ -257,7 +270,7 @@ internal sealed class BrowserTaskTools
 
         if (decision.IsApproved)
         {
-            _state.Approve(@ref, element.Name, url);
+            _state.Approve(@ref, element, url);
             return $"Approved. Click {@ref} now.";
         }
 
@@ -286,6 +299,20 @@ internal sealed class BrowserTaskTools
         _state.Failed(reason);
         _logger.LogWarning("browser_task failed after {Steps} step(s): {Reason}", _state.Steps, reason);
         return "Task marked failed. Stop emitting tool calls.";
+    }
+
+    /// <summary>The element's description, or null when it can't be inspected (detached, stale ref).</summary>
+    private async Task<ElementDescription?> TryDescribeAsync(string elementRef)
+    {
+        try
+        {
+            return await _page.DescribeRefAsync(elementRef);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "browser_task: could not describe ref={Ref}", elementRef);
+            return null;
+        }
     }
 
     private static string Label(ElementDescription element) =>
@@ -421,12 +448,22 @@ internal sealed class BrowserTaskState
         SessionRef = sessionRef;
     }
 
-    /// <summary>Records a typed value (held in memory for the confirmation payload; never logged).</summary>
-    public void RecordTyped(string elementRef, string label, string value, bool secret, Uri url)
+    /// <summary>
+    /// Records a typed value (held in memory for the confirmation payload;
+    /// never logged). <paramref name="elementKey"/> identifies the element
+    /// across snapshots (its DOM path), so retyping a field replaces its
+    /// value even if its ref changed, and a renumbered ref never drops
+    /// another field's value.
+    /// </summary>
+    public void RecordTyped(string elementKey, string label, string value, bool secret, Uri url)
     {
-        _typed.RemoveAll(f => f.Ref == elementRef);
-        _typed.Add(new TypedField(elementRef, label, value, secret, PageKey(url)));
+        var page = PageKey(url);
+        _typed.RemoveAll(f => f.Key == elementKey && f.Page == page);
+        _typed.Add(new TypedField(elementKey, label, value, secret, page));
     }
+
+    /// <summary>Forgets typed values: after a navigation, or once an approved click has sent them.</summary>
+    public void ClearTyped() => _typed.Clear();
 
     /// <summary>The fields typed on the page at <paramref name="url"/>, masked where secret.</summary>
     public IReadOnlyList<ConfirmationField> TypedFieldsOn(Uri url)
@@ -435,22 +472,32 @@ internal sealed class BrowserTaskState
         return [.. _typed.Where(f => f.Page == key).Select(f => ConfirmationField.Create(f.Label, f.Value, f.Secret))];
     }
 
-    public void Approve(string elementRef, string elementName, Uri url) =>
-        _approval = new Approval(elementRef, elementName, PageKey(url));
+    /// <summary>
+    /// Records a one-shot approval for <paramref name="element"/>, bound to its
+    /// DOM identity (not the ref, which may name another element after a
+    /// re-snapshot), its accessible name and the page.
+    /// </summary>
+    public void Approve(string elementRef, ElementDescription element, Uri url) =>
+        _approval = new Approval(Identity(elementRef, element), element.Name, PageKey(url));
 
     /// <summary>
     /// Consumes the pending approval and returns true when it was for this
-    /// ref, element name and page. Any click consumes it, matched or not.
+    /// element (same DOM identity and name) on this page. Any click consumes
+    /// it, matched or not.
     /// </summary>
-    public bool TryConsumeApproval(string elementRef, string elementName, Uri url)
+    public bool TryConsumeApproval(string elementRef, ElementDescription element, Uri url)
     {
         var approval = _approval;
         _approval = null;
         return approval is not null
-            && approval.Ref == elementRef
-            && approval.Name == elementName
+            && approval.Element == Identity(elementRef, element)
+            && approval.Name == element.Name
             && approval.Page == PageKey(url);
     }
+
+    // The DOM path when known; the ref only as a fallback.
+    private static string Identity(string elementRef, ElementDescription element) =>
+        element.Path ?? $"ref:{elementRef}";
 
     public void ClearApprovals() => _approval = null;
 
@@ -458,7 +505,7 @@ internal sealed class BrowserTaskState
     private static string PageKey(Uri url) =>
         url.IsAbsoluteUri ? url.GetLeftPart(UriPartial.Query) : url.ToString();
 
-    private sealed record TypedField(string Ref, string Label, string Value, bool Secret, string Page);
+    private sealed record TypedField(string Key, string Label, string Value, bool Secret, string Page);
 
-    private sealed record Approval(string Ref, string Name, string Page);
+    private sealed record Approval(string Element, string Name, string Page);
 }

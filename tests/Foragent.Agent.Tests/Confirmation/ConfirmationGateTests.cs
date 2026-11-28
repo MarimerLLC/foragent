@@ -1,5 +1,6 @@
 using Foragent.Agent.Tests.BrowserTask;
 using Foragent.Browser;
+using Foragent.Capabilities;
 using Foragent.Capabilities.BrowserTask;
 using Foragent.Capabilities.Confirmation;
 using Microsoft.Extensions.Options;
@@ -30,7 +31,7 @@ public class ConfirmationGateTests
 
         Assert.Equal(ConfirmationOutcome.TimedOut, decision.Outcome);
         Assert.Equal(1, session.Exports);
-        Assert.Equal("""{"cookies":[{"name":"sid"}]}""", store.TryGet(TestCaller.Default.TenantId, decision.SessionRef!));
+        Assert.Equal("""{"cookies":[{"name":"sid"}]}""", store.Peek(TestCaller.Default.TenantId, decision.SessionRef!));
         Assert.Equal(0, holds.Held);
     }
 
@@ -47,7 +48,7 @@ public class ConfirmationGateTests
         var refused = await gate.ConfirmAsync(ConfirmPolicy.Always, Request, Session(), TestCaller.Default, second, default);
 
         Assert.Equal(ConfirmationOutcome.HoldRefused, refused.Outcome);
-        Assert.NotNull(store.TryGet(TestCaller.Default.TenantId, refused.SessionRef!));
+        Assert.NotNull(store.Peek(TestCaller.Default.TenantId, refused.SessionRef!));
         Assert.Empty(second.Requests);
 
         release.SetResult(ConfirmationOutcome.Approved);
@@ -97,6 +98,55 @@ public class ConfirmationGateTests
     }
 
     [Fact]
+    public async Task NobodyToAsk_IsUnavailable_WithoutHoldingOrSaving()
+    {
+        // A full pod would otherwise answer HoldRefused: a "retry later" that can't succeed.
+        var (gate, _, store) = TestConfirmation.Create(maxHeldContexts: 0);
+        var session = Session();
+
+        var decision = await gate.ConfirmAsync(
+            ConfirmPolicy.Always, Request, session, TestCaller.Default, NullTaskInteraction.Instance, default);
+
+        Assert.Equal(ConfirmationOutcome.Unavailable, decision.Outcome);
+        Assert.Null(decision.SessionRef);
+        Assert.Equal(0, session.Exports);
+        Assert.Equal(0, store.Count);
+    }
+
+    [Fact]
+    public void SessionStateStore_IsBounded_PerTenantAndPerPod_AndRefsAreSingleUse()
+    {
+        var clock = new ManualTimeProvider();
+        var store = new InMemorySessionStateStore(Options.Create(new ContextHoldOptions
+        {
+            MaxSessionStatesPerTenant = 2,
+            MaxSessionStates = 3,
+        }), clock);
+
+        string Save(string tenant)
+        {
+            clock.Now += TimeSpan.FromSeconds(1);
+            return store.Save(tenant, "{}");
+        }
+
+        var a1 = Save("a");
+        var a2 = Save("a");
+        var a3 = Save("a");
+        Assert.Null(store.Peek("a", a1)); // the tenant's oldest was evicted
+        Assert.NotNull(store.Peek("a", a2));
+
+        var b1 = Save("b");
+        var c1 = Save("c");
+        Assert.Equal(3, store.Count);
+        Assert.Null(store.Peek("a", a2)); // the pod's oldest was evicted
+        Assert.NotNull(store.Peek("a", a3));
+        Assert.NotNull(store.Peek("b", b1));
+
+        Assert.Equal("{}", store.TryTake("c", c1));
+        Assert.Null(store.TryTake("c", c1));
+    }
+
+    [Fact]
     public async Task PolicyNever_IsApproved_WithoutAskingOrHolding()
     {
         var (gate, _, _) = TestConfirmation.Create(maxHeldContexts: 0);
@@ -120,13 +170,13 @@ public class ConfirmationGateTests
         var sessionRef = store.Save("tenant-a", "{\"a\":1}");
 
         Assert.Matches("^[A-Za-z0-9_-]{22}$", sessionRef);
-        Assert.Equal("{\"a\":1}", store.TryGet("tenant-a", sessionRef));
-        Assert.Null(store.TryGet("tenant-b", sessionRef));
+        Assert.Equal("{\"a\":1}", store.Peek("tenant-a", sessionRef));
+        Assert.Null(store.Peek("tenant-b", sessionRef));
         store.Remove("tenant-b", sessionRef);
-        Assert.NotNull(store.TryGet("tenant-a", sessionRef));
+        Assert.NotNull(store.Peek("tenant-a", sessionRef));
 
         clock.Now += TimeSpan.FromMinutes(11);
-        Assert.Null(store.TryGet("tenant-a", sessionRef));
+        Assert.Null(store.Peek("tenant-a", sessionRef));
     }
 
     [Fact]
@@ -139,6 +189,8 @@ public class ConfirmationGateTests
         Assert.True(ConsequentialClassifier.IsConsequential(Button("Reply")));
         Assert.True(ConsequentialClassifier.IsConsequential(Button("Next", "submit", "post")));
         Assert.False(ConsequentialClassifier.IsConsequential(Button("Next", "submit", "get")));
+        // A formmethod=post override arrives as FormMethod "post" from DescribeRefAsync.
+        Assert.True(ConsequentialClassifier.IsConsequential(Button("Save", "submit", "post")));
         Assert.False(ConsequentialClassifier.IsConsequential(Button("Search")));
         Assert.False(ConsequentialClassifier.IsConsequential(Button("Repository")));
         Assert.True(ConsequentialClassifier.IsProhibited(Button("Proceed to checkout")));

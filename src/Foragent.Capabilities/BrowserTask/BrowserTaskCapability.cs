@@ -66,7 +66,7 @@ public sealed class BrowserTaskCapability(
         string? storageState = null;
         if (input.SessionRef is not null)
         {
-            storageState = sessionStates.TryGet(caller.TenantId, input.SessionRef);
+            storageState = sessionStates.TryTake(caller.TenantId, input.SessionRef);
             if (storageState is null)
                 return CapabilityOutcome<BrowserTaskResult>.Fail(UnknownSessionRefError);
         }
@@ -88,6 +88,8 @@ public sealed class BrowserTaskCapability(
         }
 
         using var budgetCts = new CancellationTokenSource(TimeSpan.FromSeconds(input.MaxSeconds));
+        // Started with the timer, so a pause computes the time really left.
+        var budget = new BudgetClock(budgetCts, TimeSpan.FromSeconds(input.MaxSeconds));
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, budgetCts.Token);
 
         var state = new BrowserTaskState();
@@ -103,8 +105,7 @@ public sealed class BrowserTaskCapability(
 
             state.MaxSteps = input.MaxSteps;
             var confirmation = new BrowserTaskConfirmation(
-                confirmationGate, session, caller, input.Confirm,
-                new BudgetClock(budgetCts, TimeSpan.FromSeconds(input.MaxSeconds)), ct);
+                confirmationGate, session, caller, input.Confirm, budget, ct);
             var tools = new BrowserTaskTools(page, state, input.Allowlist, interaction, confirmation, logger).BuildFunctions();
 
             var primingText = await priming.BuildAsync(input.Intent, input.Allowlist, linkedCts.Token);

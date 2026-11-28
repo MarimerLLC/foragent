@@ -292,7 +292,7 @@ public class BrowserTaskConfirmationTests
         Assert.Equal("suspended", outcome.Value!.Status);
         Assert.Contains("sessionRef", outcome.Value.Summary);
         var sessionRef = Assert.IsType<string>(outcome.Value.SessionRef);
-        Assert.Equal(factory.ExportedState, store.TryGet(TestCaller.Default.TenantId, sessionRef));
+        Assert.Equal(factory.ExportedState, store.Peek(TestCaller.Default.TenantId, sessionRef));
         Assert.Empty(page.Clicks);
     }
 
@@ -309,6 +309,10 @@ public class BrowserTaskConfirmationTests
 
         Assert.Equal("done", outcome.Value!.Status);
         Assert.Equal("""{"cookies":[{"name":"resumed"}]}""", Assert.Single(factory.StorageStates));
+
+        // A ref is single-use: replaying it is an error.
+        var replay = await RunAsync(cap, new ScriptedTaskInteraction(), sessionRef: sessionRef);
+        Assert.Equal(BrowserTaskCapability.UnknownSessionRefError, replay.Error);
     }
 
     [Fact]
@@ -329,6 +333,82 @@ public class BrowserTaskConfirmationTests
             Assert.Equal(BrowserTaskCapability.UnknownSessionRefError, outcome.Error);
         }
         Assert.Equal(0, factory.SessionsCreated);
+    }
+
+    [Fact]
+    public async Task ValuesAlreadySent_AreNotShownInTheNextConfirmation()
+    {
+        var (cap, page, _, _) = Build(null,
+            Call("type", new { @ref = TextRef, text = "Reply A" }),
+            Call("confirm", new { @ref = PostRef, action = "Reply", summary = "First reply." }),
+            Call("click", new { @ref = PostRef }),
+            Call("type", new { @ref = "e12", text = "Reply B" }),
+            Call("confirm", new { @ref = PostRef, action = "Reply", summary = "Second reply." }),
+            Call("click", new { @ref = PostRef }),
+            Call("done", new { summary = "ok" }),
+            ScriptedChatClient.Text("stop"));
+        page.Descriptions["e12"] = FakeBrowserAgentPage.TextBox("Second reply box");
+        var interaction = new ScriptedTaskInteraction();
+
+        await RunAsync(cap, interaction);
+
+        Assert.Equal(2, interaction.Requests.Count);
+        Assert.Equal(["Reply B"], interaction.Requests[1].Fields.Select(f => f.Value));
+        Assert.Equal([PostRef, PostRef], page.Clicks);
+    }
+
+    [Fact]
+    public async Task Approval_FollowsTheElement_NotTheRef()
+    {
+        var (cap, page, _, _) = Build(null,
+            Call("confirm", new { @ref = PostRef, action = "Reply", summary = "Replies." }),
+            // After a re-snapshot the same button is e9, and e5 is another "Post".
+            Call("click", new { @ref = "e6" }),
+            Call("confirm", new { @ref = PostRef, action = "Reply", summary = "Replies." }),
+            Call("click", new { @ref = "e9" }),
+            Call("done", new { summary = "ok" }),
+            ScriptedChatClient.Text("stop"));
+        page.Descriptions[PostRef] = FakeBrowserAgentPage.PostButton(path: "main/form:1/button:1");
+        page.Descriptions["e9"] = FakeBrowserAgentPage.PostButton(path: "main/form:1/button:1");
+        page.Descriptions["e6"] = FakeBrowserAgentPage.PostButton(path: "main/form:2/button:1");
+
+        await RunAsync(cap, new ScriptedTaskInteraction());
+
+        // The same-named button elsewhere was refused; the approved one went through under its new ref.
+        Assert.Equal(["e9"], page.Clicks);
+    }
+
+    [Fact]
+    public async Task RetypingAFieldUnderANewRef_ReplacesItsValue()
+    {
+        var (cap, page, _, _) = Build(null,
+            Call("type", new { @ref = TextRef, text = "draft" }),
+            Call("type", new { @ref = "e4", text = "final" }),
+            Call("confirm", new { @ref = PostRef, action = "Post", summary = "Posts." }),
+            Call("done", new { summary = "ok" }),
+            ScriptedChatClient.Text("stop"));
+        page.Descriptions[TextRef] = FakeBrowserAgentPage.TextBox("Post text", path: "#compose");
+        page.Descriptions["e4"] = FakeBrowserAgentPage.TextBox("Post text", path: "#compose");
+        var interaction = new ScriptedTaskInteraction();
+
+        await RunAsync(cap, interaction);
+
+        Assert.Equal(["final"], Assert.Single(interaction.Requests).Fields.Select(f => f.Value));
+    }
+
+    [Fact]
+    public async Task UndescribableElement_IsNotClicked()
+    {
+        var (cap, page, _, _) = Build(null,
+            Call("click", new { @ref = "e1" }),
+            Call("done", new { summary = "ok" }),
+            ScriptedChatClient.Text("stop"));
+        page.UndescribableRefs.Add("e1");
+
+        var outcome = await RunAsync(cap, new ScriptedTaskInteraction());
+
+        Assert.Equal("done", outcome.Value!.Status);
+        Assert.Empty(page.Clicks);
     }
 
     [Fact]

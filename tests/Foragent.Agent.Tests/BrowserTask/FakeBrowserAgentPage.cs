@@ -23,6 +23,9 @@ internal sealed class FakeBrowserAgentPage : IBrowserAgentPage
     /// </summary>
     public Dictionary<string, ElementDescription> Descriptions { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Refs whose description fails, as for a detached element.</summary>
+    public HashSet<string> UndescribableRefs { get; } = new(StringComparer.Ordinal);
+
     /// <summary>The refs actually clicked, in order.</summary>
     public IReadOnlyList<string> Clicks
     {
@@ -68,10 +71,14 @@ internal sealed class FakeBrowserAgentPage : IBrowserAgentPage
         return Task.CompletedTask;
     }
 
-    public Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default) =>
-        Task.FromResult(Descriptions.TryGetValue(elementRef, out var d)
+    public Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default)
+    {
+        if (UndescribableRefs.Contains(elementRef))
+            throw new TimeoutException($"Fake: {elementRef} is detached.");
+        return Task.FromResult(Descriptions.TryGetValue(elementRef, out var d)
             ? d
             : new ElementDescription("button", "button", $"button {elementRef}", "button", null));
+    }
 
     public ValueTask DisposeAsync()
     {
@@ -80,10 +87,11 @@ internal sealed class FakeBrowserAgentPage : IBrowserAgentPage
     }
 
     // Common element shapes for tests.
-    public static ElementDescription PostButton(string name = "Post") => new("button", "button", name, "submit", "post");
+    public static ElementDescription PostButton(string name = "Post", string? path = null) =>
+        new("button", "button", name, "submit", "post", Path: path);
 
-    public static ElementDescription TextBox(string name, string type = "text", string? autocomplete = null) =>
-        new("input", "textbox", name, type, "post", autocomplete);
+    public static ElementDescription TextBox(string name, string type = "text", string? autocomplete = null, string? path = null) =>
+        new("input", "textbox", name, type, "post", autocomplete, path);
 }
 
 internal sealed class FakeAgentBrowserSession(FakeBrowserAgentPage page, Func<string> exportState) : IBrowserSession

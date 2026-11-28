@@ -228,12 +228,17 @@ the `sessionRef` argument of the same tool, and Foragent seeds the new
 context with that state (cookies and local storage, not the open page),
 so the planner starts again from the intent without logging in again.
 Refs are tenant-scoped (another tenant's ref reads as unknown, the same
-as an expired one) and live for `SessionStateLifetime` (default 1 hour).
+as an expired one), single-use (a resume consumes the ref), and live for
+`SessionStateLifetime` (default 1 hour). The store is also capped by
+count, per tenant (`MaxSessionStatesPerTenant`, default 8) and per pod
+(`MaxSessionStates`, default 64); saving beyond a cap evicts the oldest.
 The saved state is credential-class: never logged, never returned, only
 its ref. Step 11 keeps it in an in-memory store, so a pod restart drops
 it like an in-flight task (§3.6); step 12 persists it through the broker
-(§6.5). The three bounds are the `ForagentHold` config section
-(`HoldTimeout`, `MaxHeldContexts` default 4, `SessionStateLifetime`).
+(§6.5). All of these are the `ForagentHold` config section. A call that
+has no way to ask a human at all is answered `rejected` at once: it
+takes no hold slot and saves no state, since a "retry later" could never
+succeed.
 
 ### 3.6 Concurrency
 
@@ -588,10 +593,14 @@ it as a backstop: it describes the target element (role, accessible name,
 type, the form's method) and refuses a click that looks consequential —
 a consequential verb in its name, or the submit control of a
 `method=post` form — unless a matching approval exists. An approval is
-one-shot and bound to the ref, the element's name and the page; typing,
-navigating or any other click cancels it. The payload the human sees is
-the action, the planner's summary, the URL and every value typed on that
-page under its label, with password and one-time-code fields masked. A
+one-shot and bound to the element's DOM identity (its `id`, or its
+tag/position path), its name and the page, not to the ref, which may
+name another element after a re-snapshot. Typing, navigating or any
+other click cancels it, and an element that can't be inspected isn't
+clicked. The payload the human sees is the action, the planner's
+summary, the URL and the values typed on that page since the last
+approved click, under their labels, with password and one-time-code
+fields masked. A
 narrow prohibited-name list (create account, sign up, buy, purchase,
 pay, checkout, place order, transfer) is refused outright. The
 heuristic is a backstop, not a guarantee: a false positive costs one

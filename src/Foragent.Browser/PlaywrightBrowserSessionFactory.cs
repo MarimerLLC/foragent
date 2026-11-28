@@ -390,7 +390,10 @@ internal sealed class PlaywrightBrowserAgentPage(
     public async Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var raw = await page.Locator($"aria-ref={elementRef}").EvaluateAsync<JsonElement>(DescribeScript);
+        // Short timeout: a ref that no longer resolves should fail fast, not
+        // wait out Playwright's 30-second default before the click.
+        var raw = await page.Locator($"aria-ref={elementRef}").EvaluateAsync<JsonElement>(
+            DescribeScript, null, new LocatorEvaluateOptions { Timeout = 5000 });
         static string? Str(JsonElement e, string name) =>
             e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         return new ElementDescription(
@@ -399,11 +402,14 @@ internal sealed class PlaywrightBrowserAgentPage(
             Name: Str(raw, "name") ?? "",
             InputType: Str(raw, "type"),
             FormMethod: Str(raw, "formMethod"),
-            Autocomplete: Str(raw, "autocomplete"));
+            Autocomplete: Str(raw, "autocomplete"),
+            Path: Str(raw, "path"));
     }
 
     // One pass in the page: accessible name in the usual precedence, the
-    // control type (a <button> defaults to submit) and the form's method.
+    // control type (a <button> defaults to submit), the method it submits
+    // with (its own formmethod wins over the form's) and a DOM path that,
+    // unlike the ref, stays the same across snapshots.
     private const string DescribeScript = """
         (el) => {
           const clean = (s) => (s || '').replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -428,8 +434,21 @@ internal sealed class PlaywrightBrowserAgentPage(
             else role = null;
           }
           const form = el.form || el.closest('form');
-          const formMethod = form ? (form.getAttribute('method') || 'get').toLowerCase() : null;
-          return { tag, role, name, type, formMethod, autocomplete: el.getAttribute('autocomplete') };
+          const own = el.getAttribute('formmethod');
+          const formMethod = form ? (own || form.getAttribute('method') || 'get').toLowerCase() : null;
+          let path;
+          if (el.id) {
+            path = '#' + el.id;
+          } else {
+            const parts = [];
+            for (let n = el; n && n.nodeType === 1 && n !== document.body; n = n.parentElement) {
+              let i = 1;
+              for (let s = n.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === n.tagName) i++;
+              parts.unshift(n.tagName.toLowerCase() + ':' + i);
+            }
+            path = parts.join('/');
+          }
+          return { tag, role, name, type, formMethod, autocomplete: el.getAttribute('autocomplete'), path };
         }
         """;
 

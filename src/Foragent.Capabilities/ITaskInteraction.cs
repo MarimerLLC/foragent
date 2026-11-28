@@ -31,6 +31,14 @@ public interface ITaskInteraction
     /// state first.
     /// </summary>
     Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// False when this interaction has no way to ask a human at all, so
+    /// <see cref="ConfirmAsync"/> would only answer
+    /// <see cref="ConfirmationOutcome.Unavailable"/>. The gate checks it first,
+    /// so such a call takes no hold slot and saves no state.
+    /// </summary>
+    bool CanConfirm { get; }
 }
 
 /// <summary>
@@ -50,4 +58,6 @@ public sealed class NullTaskInteraction : ITaskInteraction
 
     public Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default) =>
         Task.FromResult(ConfirmationOutcome.Unavailable);
+
+    public bool CanConfirm => false;
 }

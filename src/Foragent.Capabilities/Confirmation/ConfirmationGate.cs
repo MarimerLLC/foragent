@@ -34,6 +34,14 @@ public sealed class ConfirmationGate(
             return ConfirmationDecision.Approved;
         }
 
+        // Nobody can be asked: say so at once. Holding a slot or saving a
+        // resumable state would only promise a retry that can't succeed.
+        if (!interaction.CanConfirm)
+        {
+            Audit(request, caller, nameof(ConfirmationOutcome.Unavailable));
+            return new ConfirmationDecision(ConfirmationOutcome.Unavailable);
+        }
+
         using var lease = holds.TryAcquire();
         if (lease is null)
         {

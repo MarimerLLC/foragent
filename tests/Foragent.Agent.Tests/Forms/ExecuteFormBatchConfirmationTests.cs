@@ -108,7 +108,7 @@ public class ExecuteFormBatchConfirmationTests
         Assert.Equal("suspended", suspended.Value!.Status);
         Assert.Equal(2, suspended.Value.Pending);
         var sessionRef = Assert.IsType<string>(suspended.Value.SessionRef);
-        Assert.Equal(factory.ExportedState, store.TryGet(TestCaller.Default.TenantId, sessionRef));
+        Assert.Equal(factory.ExportedState, store.Peek(TestCaller.Default.TenantId, sessionRef));
 
         var resumed = await cap.ExecuteAsync(Input(2, sessionRef: sessionRef), TestCaller.Default, new ScriptedTaskInteraction(), default);
 

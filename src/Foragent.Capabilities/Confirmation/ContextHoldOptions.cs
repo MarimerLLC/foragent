@@ -16,6 +16,12 @@ public sealed class ContextHoldOptions
 
     /// <summary>How long a saved session state stays resumable through its <c>sessionRef</c>.</summary>
     public TimeSpan SessionStateLifetime { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>Saved session states kept per tenant; saving another evicts that tenant's oldest.</summary>
+    public int MaxSessionStatesPerTenant { get; set; } = 8;
+
+    /// <summary>Saved session states kept per pod; saving another evicts the oldest.</summary>
+    public int MaxSessionStates { get; set; } = 64;
 }
 
 /// <summary>

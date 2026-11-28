@@ -71,10 +71,12 @@ Its cookies and storage are saved first. If nobody answers in time, or
 the pod is already full, the result is status `suspended` with a
 `sessionRef`: call the tool again with the same arguments plus
 `sessionRef` to start again from the saved browser state (not the open
-page). A `sessionRef` lives for `ForagentHold:SessionStateLifetime`
-(default 1 hour) and only for the tenant that got it; an unknown,
-expired or other-tenant ref is the error "sessionRef is unknown or
-expired; start the task again". The saved state itself is never
+page). A `sessionRef` works once, lives for
+`ForagentHold:SessionStateLifetime` (default 1 hour), and only for the
+tenant that got it; Foragent keeps at most `MaxSessionStatesPerTenant`
+(8) per tenant and `MaxSessionStates` (64) per pod, dropping the oldest.
+An unknown, used, expired or other-tenant ref is the error "sessionRef
+is unknown or expired; start the task again". The saved state itself is never
 returned.
 
 ### `browser_task`
@@ -206,8 +208,11 @@ valid only within the snapshot they came from.
 - `type(ref, text)` — fill by ref. Cancels any pending approval.
 - `wait_for(ref, timeoutSeconds?)` — wait for visibility.
 - `confirm(ref, action, summary)` — ask the human to approve the click
-  on `ref`. An approval is one-shot, bound to the ref, the element's
-  name and the page; typing, navigating or another click cancels it. Any
+  on `ref`. An approval is one-shot, bound to the element itself (its
+  DOM identity, so a re-snapshot that renumbers refs doesn't move it to
+  another element), its name and the page; typing, navigating or another
+  click cancels it. The payload lists the values typed on the page since
+  the last approved click. Any
   other outcome ends the task, and every tool then answers "Task ended —
   stop".
 - `done(summary, result?)` — mark complete.

@@ -29,4 +29,6 @@ internal sealed class ApprovingInteraction : ITaskInteraction
         Requests.Add(request);
         return Task.FromResult(ConfirmationOutcome.Approved);
     }
+
+    public bool CanConfirm => true;
 }

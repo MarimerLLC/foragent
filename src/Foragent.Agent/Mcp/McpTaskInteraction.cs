@@ -71,6 +71,8 @@ internal sealed class McpTaskInteraction(
     public Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default) =>
         confirm is null ? Task.FromResult(ConfirmationOutcome.Unavailable) : confirm(request, cancellationToken);
 
+    public bool CanConfirm => confirm is not null;
+
     private static Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>> ElicitThrough(
         McpServer server, ILogger logger) =>
         async (request, ct) =>

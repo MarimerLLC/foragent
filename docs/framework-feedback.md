@@ -916,9 +916,10 @@ with a human wait.
   `click` tool backs it up: it describes the element (one
   `EvaluateAsync` on the `aria-ref` locator) and refuses an unapproved
   click whose accessible name has a consequential verb, or that is the
-  submit control of a `method=post` form. Approvals are one-shot and
-  bound to ref + element name + page, because refs may renumber between
-  snapshots. Removing the click-side check fails five tests in
+  submit control of a `method=post` form (or a control whose own
+  `formmethod` is post). Approvals are one-shot and bound to the
+  element's DOM path + name + page rather than the ref, because refs may
+  renumber between snapshots; typed values are keyed the same way. Removing the click-side check fails five tests in
   `BrowserTaskConfirmationTests`, so the "no click without approval"
   property is tested, not assumed.
 - **Masking happens before the request is built.** Typed values are kept
@@ -934,7 +935,7 @@ with a human wait.
 
 ### Verification
 
-- 136 tests in `Foragent.Agent.Tests`: capability tests for approve,
+- 144 tests in `Foragent.Agent.Tests`: capability tests for approve,
   reject, unavailable, timeout, the click backstop (one-shot approvals,
   typing invalidates, another element's approval doesn't cover a click,
   submit-in-POST-form), masking, policy `never`, the prohibited list,
@@ -950,6 +951,15 @@ with a human wait.
   the channel read's callback could complete the tool's `catch`/`finally`
   inline and dispose the "cancel the run" registration before it ran.
   The catch now cancels the run itself.
+- **Code-review fixes:** a confirmation no longer repeats values an
+  approved click already sent; approvals and typed values follow the
+  element's DOM path, not the ref; the budget clock starts with the
+  budget timer; a call that can't ask anyone is `rejected` without
+  holding a slot or saving state; saved states are single-use and capped
+  per tenant and per pod; only one request at a time can attach to a
+  parked run, and only it can cancel the run; a `click` whose element
+  can't be described isn't issued; `formmethod` overrides are read; and
+  the registry prunes abandoned runs on a timer.
 - `Foragent.Browser.Tests` against real Chromium: `DescribeRefAsync` on
   a POST form (role, name, type, method, autocomplete), a storage-state
   export seeding a new context with the cookie, and the learn → execute

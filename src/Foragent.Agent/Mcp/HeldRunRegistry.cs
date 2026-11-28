@@ -20,28 +20,43 @@ namespace Foragent.Agent.Mcp;
 /// request attached. A pod restart drops parked runs, like in-memory tasks
 /// (spec §3.6).
 /// </remarks>
-internal sealed class HeldRunRegistry(ILogger<HeldRunRegistry> logger, TimeProvider? time = null) : IDisposable
+internal sealed class HeldRunRegistry : IDisposable
 {
+    /// <summary>How often expired runs are evicted even when no request arrives.</summary>
+    internal static readonly TimeSpan PruneInterval = TimeSpan.FromMinutes(1);
+
+    private readonly ConcurrentDictionary<string, HeldRun> _runs = new(StringComparer.Ordinal);
+    private readonly ILogger<HeldRunRegistry> _logger;
+    private readonly TimeProvider _time;
+    private readonly ITimer _pruneTimer;
+
+    public HeldRunRegistry(ILogger<HeldRunRegistry> logger, TimeProvider? time = null)
+    {
+        _logger = logger;
+        _time = time ?? TimeProvider.System;
+        // Without this, an idle pod would never evict runs whose answer
+        // never came back (Start and Find also prune).
+        _pruneTimer = _time.CreateTimer(_ => Prune(), null, PruneInterval, PruneInterval);
+    }
+
     /// <summary>Cancels every parked run when the host shuts down.</summary>
     public void Dispose()
     {
+        _pruneTimer.Dispose();
         foreach (var run in _runs.Values)
             run.Cancel();
         _runs.Clear();
     }
 
-    private readonly ConcurrentDictionary<string, HeldRun> _runs = new(StringComparer.Ordinal);
-    private readonly TimeProvider _time = time ?? TimeProvider.System;
-
     /// <summary>Runs currently registered (parked or attached).</summary>
     public int Count => _runs.Count;
 
     /// <summary>
-    /// Registers a run, attaches <paramref name="progress"/> to it and starts
-    /// <paramref name="body"/> in the background with the run's own
-    /// cancellation, independent of any request.
+    /// Registers a run, attaches the starting request to it (the returned
+    /// owner) and starts <paramref name="body"/> in the background with the
+    /// run's own cancellation, independent of any request.
     /// </summary>
-    public HeldRun Start(
+    public (HeldRun Run, object Owner) Start(
         string tenantId,
         string argsHash,
         IProgress<ProgressNotificationValue> progress,
@@ -49,10 +64,10 @@ internal sealed class HeldRunRegistry(ILogger<HeldRunRegistry> logger, TimeProvi
     {
         Prune();
         var run = new HeldRun(NewId(), tenantId, argsHash);
-        run.Attach(progress);
+        var owner = run.TryAttach(progress)!;
         _runs[run.RunId] = run;
         _ = Task.Run(() => RunBodyAsync(run, body), CancellationToken.None);
-        return run;
+        return (run, owner);
     }
 
     /// <summary>The run, when it exists and belongs to <paramref name="tenantId"/>.</summary>
@@ -79,21 +94,21 @@ internal sealed class HeldRunRegistry(ILogger<HeldRunRegistry> logger, TimeProvi
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Held run {RunId} failed", run.RunId);
+            _logger.LogWarning(ex, "Held run {RunId} failed", run.RunId);
             result = ErrorResult($"The run failed: {ex.Message}");
         }
         run.Complete(result);
     }
 
     /// <summary>Cancels and drops runs nobody is attached to whose token has expired.</summary>
-    private void Prune()
+    internal void Prune()
     {
         var now = _time.GetUtcNow();
         foreach (var run in _runs.Values)
         {
             if (!run.IsAttached && run.ExpiresAt <= now && _runs.TryRemove(new KeyValuePair<string, HeldRun>(run.RunId, run)))
             {
-                logger.LogInformation("Evicted held run {RunId}: its answer never came back", run.RunId);
+                _logger.LogInformation("Evicted held run {RunId}: its answer never came back", run.RunId);
                 run.Cancel();
             }
         }
@@ -132,6 +147,7 @@ internal sealed class HeldRun : IProgress<ProgressNotificationValue>
     private Pending? _pending;
     private int _round;
     private IProgress<ProgressNotificationValue>? _sink;
+    private object? _owner;
 
     public HeldRun(string runId, string tenantId, string argsHash)
     {
@@ -151,7 +167,7 @@ internal sealed class HeldRun : IProgress<ProgressNotificationValue>
     /// <summary>True while a request is waiting on this run.</summary>
     public bool IsAttached
     {
-        get { lock (_gate) return _sink is not null; }
+        get { lock (_gate) return _owner is not null; }
     }
 
     /// <summary>When an unattached run may be evicted.</summary>
@@ -204,20 +220,41 @@ internal sealed class HeldRun : IProgress<ProgressNotificationValue>
 
     public ValueTask<RunEvent> NextEventAsync(CancellationToken ct) => _events.Reader.ReadAsync(ct);
 
-    public void Attach(IProgress<ProgressNotificationValue> sink)
+    /// <summary>
+    /// Attaches a request, returning its owner handle, or null when another
+    /// request is already attached: one request at a time reads the run's
+    /// events, and only the owner may detach or cancel it.
+    /// </summary>
+    public object? TryAttach(IProgress<ProgressNotificationValue> sink)
     {
         lock (_gate)
         {
+            if (_owner is not null)
+                return null;
+            _owner = new object();
             _sink = sink;
             ExpiresAt = DateTimeOffset.MaxValue;
+            return _owner;
         }
     }
 
-    /// <summary>Detaches the request; the run may be evicted from <paramref name="expiresAt"/>.</summary>
-    public void Detach(DateTimeOffset expiresAt)
+    /// <summary>True while <paramref name="owner"/> is the attached request.</summary>
+    public bool IsOwnedBy(object owner)
+    {
+        lock (_gate) return ReferenceEquals(_owner, owner);
+    }
+
+    /// <summary>
+    /// Detaches <paramref name="owner"/>; the run may be evicted from
+    /// <paramref name="expiresAt"/>. A no-op for a request that isn't the owner.
+    /// </summary>
+    public void Detach(object owner, DateTimeOffset expiresAt)
     {
         lock (_gate)
         {
+            if (!ReferenceEquals(_owner, owner))
+                return;
+            _owner = null;
             _sink = null;
             ExpiresAt = expiresAt;
         }

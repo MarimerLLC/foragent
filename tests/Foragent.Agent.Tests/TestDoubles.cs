@@ -32,6 +32,8 @@ internal sealed class ProgressCapture : ITaskInteraction
 
     public Task<ConfirmationOutcome> ConfirmAsync(ConfirmationRequest request, CancellationToken cancellationToken = default) =>
         Task.FromResult(ConfirmationOutcome.Approved);
+
+    public bool CanConfirm => true;
 }
 
 /// <summary>
@@ -44,6 +46,8 @@ internal sealed class ScriptedTaskInteraction(ConfirmationOutcome outcome = Conf
     public ConfirmationOutcome Outcome { get; set; } = outcome;
 
     public Func<ConfirmationRequest, CancellationToken, Task<ConfirmationOutcome>>? Answer { get; set; }
+
+    public bool CanConfirm { get; set; } = true;
 
     public List<ConfirmationRequest> Requests { get; } = [];
 

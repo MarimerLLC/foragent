@@ -38,6 +38,16 @@ public class ConfirmationBrowserTests(TestPageServerFixture fixture)
         var link = await page.DescribeRefAsync(RefOf(snapshot, "link", "Home"));
         Assert.Equal("link", link.Role);
         Assert.Null(link.FormMethod);
+
+        // A formmethod override on the control wins over the form's GET.
+        var save = await page.DescribeRefAsync(RefOf(snapshot, "button", "Save"));
+        Assert.Equal("post", save.FormMethod);
+
+        // The DOM path is the element's identity, the same under a new snapshot.
+        Assert.NotNull(post.Path);
+        Assert.NotEqual(post.Path, save.Path);
+        var again = await page.DescribeRefAsync(RefOf(await page.AriaSnapshotAsync(), "button", "Post"));
+        Assert.Equal(post.Path, again.Path);
     }
 
     [Fact]

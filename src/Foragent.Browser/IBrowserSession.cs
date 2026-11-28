@@ -166,15 +166,21 @@ public interface IBrowserAgentPage : IAsyncDisposable
 /// <param name="Role">Explicit <c>role</c> attribute, or the implicit role for common controls; <c>null</c> when neither applies.</param>
 /// <param name="Name">Accessible name (aria-label, label, text, value, title or placeholder), whitespace-collapsed; empty when none.</param>
 /// <param name="InputType">The control's <c>type</c> for <c>input</c> and <c>button</c> elements (a button defaults to <c>submit</c>); otherwise <c>null</c>.</param>
-/// <param name="FormMethod">Lower-case <c>method</c> of the enclosing form (<c>get</c> when unspecified), or <c>null</c> outside a form.</param>
+/// <param name="FormMethod">Lower-case method the control submits with: its own <c>formmethod</c> when set, else the enclosing form's <c>method</c> (<c>get</c> when unspecified); <c>null</c> outside a form.</param>
 /// <param name="Autocomplete">The <c>autocomplete</c> attribute, e.g. <c>one-time-code</c>; <c>null</c> when absent.</param>
+/// <param name="Path">
+/// A DOM identity for the element that survives re-snapshots (<c>#id</c>, or a
+/// tag/position path from <c>body</c>), unlike the ref. Used to bind
+/// approvals and typed values to an element; <c>null</c> when unknown.
+/// </param>
 public sealed record ElementDescription(
     string Tag,
     string? Role,
     string Name,
     string? InputType,
     string? FormMethod,
-    string? Autocomplete = null);
+    string? Autocomplete = null,
+    string? Path = null);
 
 /// <summary>
 /// A deterministic rendering of an HTML form. Produced by
