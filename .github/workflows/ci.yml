@@ -8,7 +8,10 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which Playwright 1.59 doesn't support
+    # ("Playwright does not support chromium on ubuntu26.04-x64"), so the Browser
+    # tests' Chromium install fails. Unpin after a Playwright upgrade that supports it.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
 
