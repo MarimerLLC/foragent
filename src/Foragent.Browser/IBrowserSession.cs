@@ -157,6 +157,15 @@ public interface IBrowserAgentPage : IAsyncDisposable
     /// confirmation. Reads the DOM only; never acts.
     /// </summary>
     Task<ElementDescription> DescribeRefAsync(string elementRef, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Starts a live view of this page for a human takeover (spec §5.7 item 2):
+    /// <paramref name="onFrame"/> receives each JPEG frame, and the returned
+    /// <see cref="ILiveView"/> forwards mouse and keyboard input. A frame is
+    /// acknowledged only after <paramref name="onFrame"/> returns, so a slow
+    /// viewer gets fewer frames rather than a backlog. Dispose the view to stop.
+    /// </summary>
+    Task<ILiveView> OpenLiveViewAsync(Func<LiveViewFrame, Task> onFrame, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -173,6 +182,11 @@ public interface IBrowserAgentPage : IAsyncDisposable
 /// tag/position path from <c>body</c>), unlike the ref. Used to bind
 /// approvals and typed values to an element; <c>null</c> when unknown.
 /// </param>
+/// <param name="DocumentUrl">
+/// The URL of the document the element lives in: the page's for a
+/// main-frame element, the iframe's for one inside a frame (refs reach into
+/// frames). <c>null</c> when unknown.
+/// </param>
 public sealed record ElementDescription(
     string Tag,
     string? Role,
@@ -180,7 +194,8 @@ public sealed record ElementDescription(
     string? InputType,
     string? FormMethod,
     string? Autocomplete = null,
-    string? Path = null);
+    string? Path = null,
+    string? DocumentUrl = null);
 
 /// <summary>
 /// A deterministic rendering of an HTML form. Produced by

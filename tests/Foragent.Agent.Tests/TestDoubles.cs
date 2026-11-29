@@ -1,6 +1,8 @@
 using Foragent.Browser;
 using Foragent.Capabilities;
 using Foragent.Capabilities.Confirmation;
+using Foragent.Capabilities.Takeover;
+using Foragent.Credentials;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -74,6 +76,99 @@ internal sealed class ScriptedTaskInteraction(ConfirmationOutcome outcome = Conf
         await Task.Delay(Timeout.Infinite, ct);
         return ConfirmationOutcome.Approved;
     }
+
+    // ── Takeover ─────────────────────────────────────────────────────────
+
+    public bool CanTakeover { get; set; } = true;
+
+    /// <summary>The answer to a takeover offer, unless <see cref="OfferAnswer"/> overrides it.</summary>
+    public TakeoverOffer Offer { get; set; } = TakeoverOffer.Accepted;
+
+    public Func<TakeoverRequest, CancellationToken, Task<TakeoverOffer>>? OfferAnswer { get; set; }
+
+    public List<TakeoverRequest> TakeoverRequests { get; } = [];
+
+    public List<string> CompletedTakeovers { get; } = [];
+
+    public Task<TakeoverOffer> OfferTakeoverAsync(TakeoverRequest request, CancellationToken cancellationToken = default)
+    {
+        lock (TakeoverRequests)
+            TakeoverRequests.Add(request);
+        return OfferAnswer is not null ? OfferAnswer(request, cancellationToken) : Task.FromResult(Offer);
+    }
+
+    public Task TakeoverCompletedAsync(string elicitationId, CancellationToken cancellationToken = default)
+    {
+        lock (CompletedTakeovers)
+            CompletedTakeovers.Add(elicitationId);
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// A scriptable <see cref="ITakeoverHost"/>. Each opened session completes
+/// with <see cref="AutoComplete"/> when set (as though the human pressed a
+/// button at once); otherwise the test completes it by hand.
+/// </summary>
+internal sealed class FakeTakeoverHost : ITakeoverHost
+{
+    private int _count;
+
+    public bool Configured { get; set; } = true;
+
+    public TakeoverEnd? AutoComplete { get; set; } = TakeoverEnd.Done;
+
+    public List<FakeTakeoverSession> Sessions { get; } = [];
+
+    public Task<ITakeoverSession?> OpenAsync(
+        Foragent.Browser.IBrowserAgentPage page, ICallerContext caller, string reason, TimeSpan lifetime,
+        CancellationToken cancellationToken = default)
+    {
+        if (!Configured)
+            return Task.FromResult<ITakeoverSession?>(null);
+        var n = Interlocked.Increment(ref _count);
+        var session = new FakeTakeoverSession(new Uri($"https://foragent.test/takeover/token-{n}"), $"takeover-{n}", reason);
+        lock (Sessions)
+            Sessions.Add(session);
+        if (AutoComplete is { } end)
+            session.Complete(end);
+        return Task.FromResult<ITakeoverSession?>(session);
+    }
+}
+
+internal sealed class FakeTakeoverSession(Uri url, string elicitationId, string reason) : ITakeoverSession
+{
+    private readonly TaskCompletionSource<TakeoverEnd> _end = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Uri Url { get; } = url;
+    public string ElicitationId { get; } = elicitationId;
+    public string Reason { get; } = reason;
+    public Task<TakeoverEnd> Completion => _end.Task;
+    public bool Disposed { get; private set; }
+
+    public void Complete(TakeoverEnd end) => _end.TrySetResult(end);
+
+    public ValueTask DisposeAsync()
+    {
+        Disposed = true;
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>Saved-session stores for tests.</summary>
+internal static class TestStores
+{
+    public static InMemoryStorageStateStore SavedSessions(TimeSpan? maxAge = null, TimeProvider? time = null) =>
+        new(Options.Create(new StorageStateOptions { MaxAge = maxAge ?? TimeSpan.FromDays(7) }), time);
+}
+
+/// <summary>A credential broker over a fixed set of credentials.</summary>
+internal sealed class TestCredentialBroker(params CredentialReference[] credentials) : ICredentialBroker
+{
+    public Task<CredentialReference> ResolveAsync(string credentialId, CancellationToken cancellationToken = default) =>
+        credentials.FirstOrDefault(c => c.Id == credentialId) is { } found
+            ? Task.FromResult(found)
+            : throw new CredentialNotFoundException(credentialId);
 }
 
 /// <summary>Builds the confirmation gate and its singletons for capability tests.</summary>
@@ -92,6 +187,15 @@ internal static class TestConfirmation
         var store = new InMemorySessionStateStore(options, time);
         return (new ConfirmationGate(holds, store, options, NullLogger<ConfirmationGate>.Instance), holds, store);
     }
+
+    /// <summary>A takeover gate sharing <paramref name="confirmation"/>'s hold gate and state store.</summary>
+    public static TakeoverGate Takeover(
+        (ConfirmationGate Gate, ContextHoldGate Holds, InMemorySessionStateStore Store) confirmation,
+        ITakeoverHost host,
+        TimeSpan? holdTimeout = null) =>
+        new(confirmation.Holds, confirmation.Store, host,
+            Options.Create(new ContextHoldOptions { HoldTimeout = holdTimeout ?? TimeSpan.FromMinutes(10) }),
+            NullLogger<TakeoverGate>.Instance);
 }
 
 /// <summary>A caller context with explicit ids, for tenant-scoping tests.</summary>

@@ -1,6 +1,8 @@
 using System.ClientModel;
 using Foragent.Agent;
 using Foragent.Agent.Mcp;
+using Foragent.Agent.Sessions;
+using Foragent.Agent.Takeover;
 using Foragent.Browser;
 using Foragent.Capabilities;
 using Foragent.Credentials;
@@ -184,6 +186,12 @@ builder.Services.AddForagentBrowser();
 // broker (spec §6.3, step 13).
 builder.Services.AddForagentCredentials(builder.Configuration);
 
+// ── Saved sessions (spec §6.5). With ForagentSessions:Path (appsettings sets
+//    data/sessions) a signed-in browser session is kept per tenant and
+//    credential id in Data Protection-encrypted files that survive a
+//    restart; the key ring sits at ForagentSessions:KeysPath. ─────────────
+builder.Services.AddForagentSessions(builder.Configuration);
+
 // ── MCP server (streamable HTTP + Tasks), behind API-key auth ──────────────
 
 builder.Services.AddHealthChecks();
@@ -191,10 +199,13 @@ builder.Services.AddForagentMcpServer(builder.Configuration);
 
 var app = builder.Build();
 
+// The takeover live view streams over a WebSocket (spec §5.7 item 2).
+app.UseWebSockets();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapHealthChecks("/health");
 app.MapForagentMcp();
+app.MapForagentTakeover();
 
 app.Logger.LogInformation(
     "Foragent starting — MCP at {Path} on {Urls}",

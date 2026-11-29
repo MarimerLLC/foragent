@@ -1,12 +1,14 @@
 using Foragent.Capabilities.Confirmation;
+using Foragent.Capabilities.Takeover;
 
 namespace Foragent.Capabilities;
 
 /// <summary>
 /// The capability's channel back to whoever invoked it, kept free of any
 /// transport types so capabilities stay testable and transport-neutral
-/// (spec §5.1). The MCP host adapts this to progress notifications and to
-/// elicitation; step 12 adds takeover (spec §5.7).
+/// (spec §5.1). The MCP host adapts this to progress notifications, to
+/// form-mode elicitation for confirmation and to URL-mode elicitation for a
+/// browser takeover (spec §5.7).
 /// </summary>
 public interface ITaskInteraction
 {
@@ -39,6 +41,41 @@ public interface ITaskInteraction
     /// so such a call takes no hold slot and saves no state.
     /// </summary>
     bool CanConfirm { get; }
+
+    /// <summary>
+    /// True when this interaction can show the human a link to take over the
+    /// browser (spec §5.7 item 2): the call can ask, and the client supports
+    /// URL-mode elicitation. <see cref="TakeoverGate"/> checks it first.
+    /// </summary>
+    bool CanTakeover => false;
+
+    /// <summary>
+    /// Offers the human the takeover link in <paramref name="request"/>. The
+    /// answer is consent to open it, not the end of the takeover, which the
+    /// live view reports. Returns <see cref="TakeoverOffer.Unavailable"/> when
+    /// the link can't be shown; never throws for that. Call through
+    /// <see cref="TakeoverGate"/>.
+    /// </summary>
+    Task<TakeoverOffer> OfferTakeoverAsync(TakeoverRequest request, CancellationToken cancellationToken = default) =>
+        Task.FromResult(TakeoverOffer.Unavailable);
+
+    /// <summary>
+    /// Tells the client that the takeover <paramref name="elicitationId"/>
+    /// finished out of band, where the transport has a way to (MCP's
+    /// <c>notifications/elicitation/complete</c>). Best effort; never throws.
+    /// The gate doesn't wait for it.
+    /// </summary>
+    Task TakeoverCompletedAsync(string elicitationId, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    /// <summary>
+    /// Sends something on the caller's open request while a human takes a
+    /// long time (a takeover), so an HTTP client or proxy timeout doesn't
+    /// end it. Called periodically by <see cref="TakeoverGate"/>. A no-op
+    /// where nothing is waiting on a request (task mode polls). Best effort;
+    /// never throws.
+    /// </summary>
+    Task KeepAliveAsync(string message, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 /// <summary>

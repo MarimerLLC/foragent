@@ -11,6 +11,13 @@ public sealed class ContextHoldOptions
     /// <summary>How long a context waits for an answer before the task is suspended.</summary>
     public TimeSpan HoldTimeout { get; set; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// While a human works in a takeover, how often something is sent on the
+    /// caller's open request, so an HTTP client or proxy idle timeout doesn't
+    /// cancel it.
+    /// </summary>
+    public TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(15);
+
     /// <summary>How many contexts this pod holds open at once; beyond that a step is suspended at once.</summary>
     public int MaxHeldContexts { get; set; } = 4;
 
@@ -28,7 +35,7 @@ public sealed class ContextHoldOptions
 /// Counts held contexts against <see cref="ContextHoldOptions.MaxHeldContexts"/>.
 /// Non-blocking: a full pod refuses the hold rather than queueing it, so a
 /// burst of confirmations can't pin every browser context. Shared with
-/// step 12's takeover.
+/// the takeover gate.
 /// </summary>
 public sealed class ContextHoldGate
 {

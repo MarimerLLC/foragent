@@ -27,8 +27,9 @@ public interface ISessionStateStore
 
 /// <summary>
 /// In-memory <see cref="ISessionStateStore"/>: a pod restart drops saved
-/// states, like in-flight tasks (spec §3.6). Step 12 persists through the
-/// credential broker. Bounded by <see cref="ContextHoldOptions.SessionStateLifetime"/>
+/// states, like in-flight tasks (spec §3.6). (A signed-in session kept per
+/// credential is a different, persistent store: <c>IStorageStateStore</c>.)
+/// Bounded by <see cref="ContextHoldOptions.SessionStateLifetime"/>
 /// and by count, per tenant and per pod: saving beyond a cap evicts the
 /// oldest entry, so a caller that keeps hitting a full pod can't grow memory
 /// without limit.

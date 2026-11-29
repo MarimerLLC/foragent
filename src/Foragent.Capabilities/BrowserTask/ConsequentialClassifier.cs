@@ -38,6 +38,29 @@ internal static partial class ConsequentialClassifier
         || string.Equals(element.Autocomplete, "current-password", StringComparison.OrdinalIgnoreCase)
         || string.Equals(element.Autocomplete, "new-password", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// True for a control that only signs in: named "Log in" / "Sign in" and
+    /// nothing consequential or prohibited. <c>browser_task</c> lets it
+    /// through without a confirmation only right after <c>fill_credential</c>
+    /// on the same page.
+    /// </summary>
+    public static bool IsLoginSubmit(ElementDescription element) =>
+        LoginName().IsMatch(element.Name)
+        && !ConsequentialName().IsMatch(element.Name)
+        && !IsProhibited(element);
+
+    /// <summary>
+    /// Credential fields that name the account rather than prove it, so they
+    /// may go into a plain text or email input. Every other field (password,
+    /// pin, token…) goes only into a password input.
+    /// </summary>
+    public static bool IsIdentifierField(string field) => IdentifierFields.Contains(field);
+
+    private static readonly HashSet<string> IdentifierFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "identifier", "username", "user", "email", "login", "handle", "account",
+    };
+
     private static bool IsSubmitControl(ElementDescription element) =>
         element.InputType is "submit" or "image"
         && element.Tag is "button" or "input";
@@ -51,4 +74,7 @@ internal static partial class ConsequentialClassifier
         @"\b(create (an )?account|sign ?up|buy|purchase|pay|checkout|check out|place (your )?order|transfer)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ProhibitedName();
+
+    [GeneratedRegex(@"^\s*(log ?in|sign ?in)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LoginName();
 }

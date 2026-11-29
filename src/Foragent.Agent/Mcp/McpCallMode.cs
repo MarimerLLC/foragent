@@ -50,17 +50,41 @@ internal static class McpCallMode
     private const string MetaClientCapabilities = "io.modelcontextprotocol/clientCapabilities";
 
     /// <summary>
-    /// True when the client says it can answer elicitation, in the session's
-    /// capabilities or the request's own <c>_meta</c>.
+    /// True when the client says it can answer form-mode elicitation (what a
+    /// confirmation is), in the session's capabilities or the request's own
+    /// <c>_meta</c>: <c>elicitation.form</c>, or an <c>elicitation</c> object
+    /// naming no mode at all, which by the spec means form. A client that
+    /// names only <c>url</c> can't answer a form.
     /// </summary>
     public static bool ClientCanElicit(RequestContext<CallToolRequestParams> request)
     {
-        if (request.Server?.ClientCapabilities?.Elicitation is not null)
+        if (SupportsForm(request.Server?.ClientCapabilities?.Elicitation))
             return true;
         var rpc = request.JsonRpcRequest;
-        if (rpc?.Context?.ClientCapabilities?.Elicitation is not null)
+        if (SupportsForm(rpc?.Context?.ClientCapabilities?.Elicitation))
             return true;
-        return rpc?.Params?["_meta"]?[MetaClientCapabilities]?["elicitation"] is JsonObject;
+        return rpc?.Params?["_meta"]?[MetaClientCapabilities]?["elicitation"] is JsonObject meta
+            && (meta.ContainsKey("form") || !meta.ContainsKey("url"));
+    }
+
+    private static bool SupportsForm(ElicitationCapability? elicitation) =>
+        elicitation is not null && (elicitation.Form is not null || elicitation.Url is null);
+
+    /// <summary>
+    /// True when the client says it can answer URL-mode elicitation
+    /// (<c>elicitation.url</c>), in the session's capabilities or the
+    /// request's own <c>_meta</c>. A client that only sets an elicitation
+    /// handler advertises form mode alone (SDK 2.4), so this is opt-in:
+    /// <c>McpClientOptions.Capabilities.Elicitation.Url</c>.
+    /// </summary>
+    public static bool ClientCanElicitUrl(RequestContext<CallToolRequestParams> request)
+    {
+        if (request.Server?.ClientCapabilities?.Elicitation?.Url is not null)
+            return true;
+        var rpc = request.JsonRpcRequest;
+        if (rpc?.Context?.ClientCapabilities?.Elicitation?.Url is not null)
+            return true;
+        return rpc?.Params?["_meta"]?[MetaClientCapabilities]?["elicitation"]?["url"] is JsonObject;
     }
 
     /// <summary>True when the Tasks extension runs this call as a task.</summary>

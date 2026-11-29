@@ -123,6 +123,11 @@ in. Captured here so they aren't rediscovered:
    `Task WriteAsync(CredentialReference)` — and some backends are read-only
    (Key Vault read role), so the interface should signal write capability
    (either a feature flag or a separate `IWritableCredentialBroker`).
+   **Solved in step 12, differently:** saved sessions went into a
+   separate writable store, `IStorageStateStore` (keyed by tenant and
+   credential id), and the broker stays read-only. A read-only secret
+   backend therefore needs no write-capability flag, and session storage
+   can live somewhere else (a file, a Secret) than the passwords.
 3. **Tenancy isn't on the interface.** `ResolveAsync(string id)` has no
    tenant parameter. Production backends need to scope lookups to the A2A
    caller's tenant id. Either `ResolveAsync(TenantId, string id)` or
@@ -142,7 +147,8 @@ design in a way that allows adding it without breaking changes:
   on subsequent runs. Requires either an `IBrowserSessionFactory.CreateSessionAsync(storageState)`
   overload or a session-level "import" method. Keeping the broker
   value-shape as `IReadOnlyDictionary<string,string>` means storage state
-  (a JSON blob) just becomes `Values["json"]`.
+  (a JSON blob) just becomes `Values["json"]`. *(Done in step 12, but in a
+  separate `IStorageStateStore`, not the broker; see "Step 12" below.)*
 - **2FA via A2A `input-required` (spec §6.6).** RockBot's framework exposes
   the `input-required` state on `AgentTaskContext`, but we haven't wired
   BlueskySitePoster to detect a 2FA prompt and suspend. App passwords bypass
@@ -973,3 +979,143 @@ with a human wait.
   a POST form (role, name, type, method, autocomplete), a storage-state
   export seeding a new context with the cookie, and the learn → execute
   form test now confirming the batch once.
+
+## Step 12 — Takeover + session persistence
+
+A human can now take over the task's own browser for a login wall,
+captcha or 2FA step (spec §5.7 item 2): the planner calls
+`request_takeover`, Foragent sends a URL-mode elicitation pointing at a
+live view it serves itself, and the human finishes the step there. Signed-in
+sessions are saved per tenant and credential id and reused, and the
+planner can log in with `fill_credential` without seeing the password.
+No RockBot framework change was needed. The observations are about the
+MCP C# SDK (2.4), Playwright's CDP access, and RockBot as a caller.
+
+### Framework observations
+
+- **MCP SDK: URL mode is opt-in on the client.** A client that only sets
+  `ElicitationHandler` advertises `elicitation: { form: {} }`; the SDK adds
+  `form` only when neither `form` nor `url` is set. To get URL-mode
+  requests, a client sets
+  `McpClientOptions.Capabilities.Elicitation = { Form = new(), Url = new() }`,
+  and the same handler then receives requests with `Mode == "url"`, in
+  both the session path and the MRTR input path. Foragent's server checks
+  `elicitation.url` (session, request context or `_meta`) before offering
+  a takeover; the test harness and the sample opt in.
+- **MCP SDK: the Tasks extension relays a URL-mode `ElicitAsync`.** The
+  plan's open question. The task's input request is mode-agnostic, so a
+  URL-mode `ElicitAsync` inside a task goes `input_required` and comes
+  back through `tasks/update` like a form. `TakeoverEndToEndTests` pins it
+  in task mode and for a parked MRTR run.
+- **MCP SDK: the completion notification on a stateless server is best
+  effort.** `notifications/elicitation/complete` has to be sent on a
+  server that still has a response stream. In task mode the request that
+  created the task is long gone; in MRTR the retry that delivered the
+  answer is still attached, so that one carries it. Foragent sends it on
+  whatever server it has and swallows failures; the real completion signal
+  is the tool call finishing. Worth raising upstream: where a stateless
+  server should send a notification that belongs to a task.
+- **MCP SDK / spec: no keep-alive for a stateless request without a
+  progress token.** A plain MRTR call's retry stays open while the human
+  works in a takeover. A stateless server sends no response headers until
+  its first message, so HttpClient's default 100 s timeout (or a proxy's
+  idle timeout) cancels the request, and Foragent's parked run with it
+  (`PlainCall_ATakeoverLongerThanTheClientsHttpTimeout_StillFinishes`
+  failed before the fix). A request with a progress token can get
+  progress; one without has nothing left but `notifications/message`,
+  which 2026-07-28 deprecates (MCP9005). Foragent sends that, under a
+  pragma. Worth raising upstream: an SSE comment or priming event on
+  stateless POST streams, or a non-deprecated keep-alive notification.
+- **RockBot (caller): form-only today, by design.** RockBot's bridge
+  (`McpElicitationCoordinator`) only sets an elicitation handler, so it
+  advertises form mode, and it declines any non-form request. Against
+  Foragent that means `CanTakeover` is false and a takeover ends
+  `rejected` with guidance, which is correct and safe. Foragent never
+  falls back to a form-mode elicitation carrying the link: RockBot's
+  default `auto` responder is an LLM, so the link would land in a model's
+  context. The fix belongs in RockBot (rockbot#872 item 3: advertise `url`
+  and route it to the user's UI, not the model); resuming after a restart
+  still needs rockbot#661.
+- **Playwright: CDP is reachable and enough.** `page.Context.NewCDPSessionAsync(page)`
+  gives a raw CDP session on Chromium. `Page.startScreencast` plus
+  `Page.screencastFrameAck` stream JPEG frames with the viewport's CSS
+  size in the metadata, and Playwright's own `page.Mouse`/`page.Keyboard`
+  replay input, so nothing else is needed. `ICDPSessionEvent.OnEvent`
+  hands over a `JsonElement?` that must be cloned before an `await`.
+  Acknowledging a frame only after it has been sent to the viewer gives
+  backpressure for free.
+
+### Design notes
+
+- **The link is the capability; the first browser to run the page claims
+  it.** The token is an ephemeral, time-limited Data Protection token (like
+  `HeldRunToken`). Because a token in a URL can leak (screenshots,
+  history), the page's script POSTs `/claim` and gets an HttpOnly,
+  `SameSite=Strict` cookie scoped to the takeover's path. The socket and
+  the completion endpoint require it, and a second browser gets 410. The
+  first version claimed on the GET itself; review pointed out that Slack
+  unfurls, Outlook Safe Links and chat-app previews fetch the link before
+  the human does, which would have locked them out.
+- **The screencast runs only while someone watches.** The live view opens
+  when the WebSocket connects and closes when it drops or the takeover
+  ends, so a takeover nobody has opened yet costs a held context but no
+  frames. A reload replaces the previous viewer.
+- **Login submit after `fill_credential` skips the confirmation.** A
+  login form is usually `method=post`, so the click backstop flagged its
+  submit as consequential and an auto-login asked the human every time.
+  A "Log in" / "Sign in" control (and nothing with a consequential verb)
+  right after `fill_credential` on the same page goes through. Anything
+  else still needs `confirm`.
+- **Two separate keyed stores.** `ISessionStateStore` (step 11) holds
+  single-use, short-lived states for a `sessionRef`.
+  `IStorageStateStore` (step 12) holds the long-lived signed-in session
+  per credential. They have different lifetimes, keys and trust
+  questions, so they stay apart.
+
+### Verification
+
+- `Foragent.Agent.Tests`: gate tests (unavailable without a slot or saved
+  state, a full pod, accept then done, a completion before the offer
+  answer cancels the offer, decline, cancel in the view, timeout, a host
+  with no URL, caller cancellation; the slot is released every time);
+  `request_takeover` and `fill_credential` capability tests (the
+  credential canary across model messages, the result and progress; the
+  host, password-input and unknown-field refusals; masking in a later
+  confirmation; offered only with a credential; a login click without a
+  filled credential still needs a confirmation); session reuse (a saved
+  session seeds the context, a `sessionRef` wins, another tenant's isn't
+  loaded, `done` refreshes and `failed` doesn't, and the form tools load
+  it); in-memory and file store tests (round trip, tenants kept apart,
+  max age, no cookie or ids in the file, a file copied onto another
+  tenant's name reads as nothing, another key ring reads as nothing,
+  atomic overwrites, a restart with a persisted key ring); and MCP
+  end-to-end tests over real HTTP with the test playing the human: task
+  mode and a plain MRTR call, the claim cookie (410 for a second browser,
+  404 for tampered and ended tokens, a socket without the cookie
+  refused), frames and input over the WebSocket, a declined offer, cancel
+  in the view, a form-only client, no `PublicBaseUrl`, a hold timeout that
+  closes the live view, and the credential canary across every MCP
+  payload.
+- `Foragent.Browser.Tests` against real Chromium: the live view emits
+  JPEG frames with the viewport size, a mouse click at a button's
+  position clicks it, text and keys reach the focused input, a link the
+  human clicks to an off-list page is blocked (with a control that the
+  same click navigates when allowed), and disposing stops the frames.
+  A second Chromium page plays the human on the real takeover page:
+  connects under the CSP, clicks and types through the canvas, and
+  presses Done.
+- **Found in the security review:** `fill_credential` first fell back to
+  the task's `allowedHosts` when a credential had no `Hosts`. The caller
+  supplies that list, so any API key (or a prompt-injected agent) could
+  point a task at its own page and have a configured password typed
+  there, and, with ids resolved tenant-unscoped, sign in with another
+  tenant's credential. It now needs the operator's `Hosts` (not `*`) and
+  `Tenants` bindings and never uses the caller's list. When per-tenant
+  credential namespaces land, `ICredentialBroker.ResolveAsync` should take
+  the tenant, and the catalog should list only that tenant's ids
+  (MarimerLLC/foragent#20).
+- **Found while testing:** the page's mousedown handler focused the
+  canvas before reading the pointer position. The canvas is taller than a
+  laptop viewport, so the focus scrolled it, and the click landed about
+  90 px off. It now reads the position first and focuses with
+  `preventScroll`.

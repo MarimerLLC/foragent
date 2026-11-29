@@ -20,6 +20,9 @@ public sealed class HostAllowlist
         _wildcardAll = wildcardAll;
     }
 
+    /// <summary>True when the list contains <c>*</c> and accepts every host.</summary>
+    public bool AllowsAnyHost => _wildcardAll;
+
     /// <summary>The raw patterns, preserved for audit logging.</summary>
     public IReadOnlyList<string> Patterns { get; private init; } = [];
 

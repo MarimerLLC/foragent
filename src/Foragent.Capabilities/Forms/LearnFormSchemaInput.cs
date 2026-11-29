@@ -33,7 +33,7 @@ public sealed record LearnFormSchemaInput
     /// <summary>Optional CSS selector for the form. Defaults to the first <c>&lt;form&gt;</c>.</summary>
     public string? FormSelector { get; }
 
-    /// <summary>Optional credential id; resolved and discarded (reserved for authenticated forms).</summary>
+    /// <summary>Optional credential id: its saved session (spec §6.5) is loaded to reach a form behind a login.</summary>
     public string? CredentialId { get; }
 
     /// <summary>Optional override for the skill name; defaults to <c>sites/{host}/forms/{slug}</c>.</summary>

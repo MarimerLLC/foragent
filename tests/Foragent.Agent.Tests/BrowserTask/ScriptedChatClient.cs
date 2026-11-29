@@ -21,6 +21,9 @@ internal sealed class ScriptedChatClient : IChatClient
     /// <summary>Messages passed on the first <see cref="GetResponseAsync"/> call — the planner's initial prompt, before any tool results.</summary>
     public IReadOnlyList<ChatMessage> FirstMessages { get; private set; } = [];
 
+    /// <summary>Options passed on the first call — the planner's tool list.</summary>
+    public ChatOptions? FirstOptions { get; private set; }
+
     public ScriptedChatClient(params ChatResponse[] responses)
     {
         _responses = new Queue<ChatResponse>(responses);
@@ -50,7 +53,10 @@ internal sealed class ScriptedChatClient : IChatClient
         Turns++;
         LastMessages = captured;
         if (FirstMessages.Count == 0)
+        {
             FirstMessages = captured;
+            FirstOptions = options;
+        }
         if (_responses.Count == 0)
             return Task.FromResult(Text("(script exhausted — stopping)"));
         return Task.FromResult(_responses.Dequeue());

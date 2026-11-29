@@ -303,6 +303,23 @@ public class BrowserTaskCapabilityTests
             FakeLongTermMemory memory,
             (Capabilities.Confirmation.ConfirmationGate Gate, Capabilities.Confirmation.ContextHoldGate Holds,
                 Capabilities.Confirmation.InMemorySessionStateStore Store) confirmation,
+            params ChatResponse[] script) =>
+        BuildFull(skillStore, memory, new BrowserTaskDeps(Confirmation: confirmation), script);
+
+    /// <summary>
+    /// The capability over fakes. <paramref name="deps"/> overrides the
+    /// gates, takeover host, credentials and saved-session store.
+    /// </summary>
+    internal static (
+        BrowserTaskCapability Capability,
+        FakeBrowserAgentPage Page,
+        FakeAgentBrowserSessionFactory Factory,
+        ScriptedChatClient Scripted,
+        FakeSkillStore Skills,
+        FakeLongTermMemory Memory) BuildFull(
+            FakeSkillStore skillStore,
+            FakeLongTermMemory memory,
+            BrowserTaskDeps deps,
             params ChatResponse[] script)
     {
         var page = new FakeBrowserAgentPage();
@@ -313,7 +330,7 @@ public class BrowserTaskCapabilityTests
             .UseFunctionInvocation()
             .Build();
 
-        var broker = new StubCredentialBroker();
+        var confirmation = deps.Confirmation ?? TestConfirmation.Create(deps.HoldTimeout);
         var priming = new BrowserTaskPriming(
             skillStore,
             memory,
@@ -322,19 +339,30 @@ public class BrowserTaskCapabilityTests
         var capability = new BrowserTaskCapability(
             factory,
             wrapped,
-            broker,
+            deps.Credentials ?? new StubCredentialBroker(),
             priming,
             skillStore,
             confirmation.Gate,
+            TestConfirmation.Takeover(confirmation, deps.Host ?? new FakeTakeoverHost(), deps.HoldTimeout),
             confirmation.Store,
+            deps.Saved ?? TestStores.SavedSessions(),
             NullLogger<BrowserTaskCapability>.Instance);
 
         return (capability, page, factory, scripted, skillStore, memory);
     }
 
-    private sealed class StubCredentialBroker : ICredentialBroker
+    internal sealed class StubCredentialBroker : ICredentialBroker
     {
         public Task<CredentialReference> ResolveAsync(string credentialId, CancellationToken cancellationToken = default) =>
             throw new CredentialNotFoundException(credentialId);
     }
 }
+
+/// <summary>What <see cref="BrowserTaskCapabilityTests.BuildFull(FakeSkillStore, FakeLongTermMemory, BrowserTaskDeps, ChatResponse[])"/> wires in; null means the default fake.</summary>
+internal sealed record BrowserTaskDeps(
+    (Capabilities.Confirmation.ConfirmationGate Gate, Capabilities.Confirmation.ContextHoldGate Holds,
+        Capabilities.Confirmation.InMemorySessionStateStore Store)? Confirmation = null,
+    Capabilities.Takeover.ITakeoverHost? Host = null,
+    ICredentialBroker? Credentials = null,
+    IStorageStateStore? Saved = null,
+    TimeSpan? HoldTimeout = null);

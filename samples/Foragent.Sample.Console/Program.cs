@@ -2,7 +2,10 @@
 // annotations, reads the credential-id catalog, and runs one browser_task as
 // an MCP task (falling back to a plain call when the server doesn't run it as
 // a task). Confirmation questions are answered on the console (y/n), so an
-// intent that posts or submits something can be approved.
+// intent that posts or submits something can be approved. When Foragent
+// needs a human for a captcha, 2FA or login step, it sends a URL-mode
+// elicitation: the sample prints the link to its live view, and you finish
+// the step in your own browser.
 //
 //   dotnet run --project samples/Foragent.Sample.Console -- [endpoint] [intent] [allowedHost] [url]
 //
@@ -33,13 +36,31 @@ if (string.IsNullOrWhiteSpace(apiKey))
 // sending, submitting). This handler answers its confirmation form on the
 // console: it prints what Foragent is about to do and reads y/n. Without an
 // elicitation handler, a consequential step comes back 'rejected'.
+//
+// A takeover is a URL-mode elicitation. An SDK client advertises form mode
+// only unless it asks for URL mode too, hence Capabilities below. The link
+// is a one-time capability: whoever opens it first controls Foragent's
+// browser, so it goes to the human, never into a log or a model.
 var options = new McpClientOptions
 {
+    Capabilities = new ClientCapabilities
+    {
+        Elicitation = new ElicitationCapability { Form = new(), Url = new() },
+    },
     Handlers = new McpClientHandlers
     {
         ElicitationHandler = (request, ct) =>
         {
             Console.WriteLine();
+            if (request?.Mode == "url")
+            {
+                Console.WriteLine(request.Message);
+                Console.WriteLine($"Open this link in your browser: {request.Url}");
+                Console.Write("Press Enter once you've opened it (or type n to decline): ");
+                var declined = Console.ReadLine()?.Trim().StartsWith("n", StringComparison.OrdinalIgnoreCase) == true;
+                return ValueTask.FromResult(new ElicitResult { Action = declined ? "decline" : "accept" });
+            }
+
             Console.WriteLine(request?.Message);
             Console.Write("Approve? [y/N] ");
             var approve = Console.ReadLine()?.Trim().StartsWith("y", StringComparison.OrdinalIgnoreCase) == true;
