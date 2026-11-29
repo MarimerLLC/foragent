@@ -3,7 +3,7 @@ namespace Foragent.Capabilities;
 /// <summary>
 /// Who is calling, as established by the transport's authentication — never
 /// by the request payload (spec §7.5). Used for audit-log scopes, tenant-scoped
-/// session refs, and later for per-tenant credential namespaces.
+/// session refs, saved sessions and per-tenant credential namespaces.
 /// </summary>
 public interface ICallerContext
 {

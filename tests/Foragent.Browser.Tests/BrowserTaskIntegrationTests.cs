@@ -254,7 +254,7 @@ public class BrowserTaskIntegrationTests(TestPageServerFixture fixture)
 
     private sealed class NoCredentialsBroker : ICredentialBroker
     {
-        public Task<CredentialReference> ResolveAsync(string credentialId, CancellationToken cancellationToken = default) =>
+        public Task<CredentialReference> ResolveAsync(string tenantId, string credentialId, CancellationToken cancellationToken = default) =>
             throw new CredentialNotFoundException(credentialId);
     }
 }

@@ -353,7 +353,7 @@ public class BrowserTaskCapabilityTests
 
     internal sealed class StubCredentialBroker : ICredentialBroker
     {
-        public Task<CredentialReference> ResolveAsync(string credentialId, CancellationToken cancellationToken = default) =>
+        public Task<CredentialReference> ResolveAsync(string tenantId, string credentialId, CancellationToken cancellationToken = default) =>
             throw new CredentialNotFoundException(credentialId);
     }
 }

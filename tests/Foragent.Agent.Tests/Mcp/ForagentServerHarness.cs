@@ -67,10 +67,13 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
     /// Starts the server. <paramref name="chatClient"/> is the raw model; the
     /// harness wraps it with function invocation the way production does.
     /// With <paramref name="takeover"/>, <c>Takeover:PublicBaseUrl</c> is the
-    /// harness's own address, so takeover links point back at it.
+    /// harness's own address, so takeover links point back at it. With
+    /// <paramref name="logs"/>, everything the server logs, at every level,
+    /// goes there too.
     /// </summary>
     public static async Task<ForagentServerHarness> StartAsync(
-        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings = null, bool takeover = false)
+        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings = null, bool takeover = false,
+        CapturingLoggerProvider? logs = null)
     {
         // A pre-picked port can be taken by someone else before Kestrel binds
         // it; pick another and try again.
@@ -78,7 +81,7 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         {
             try
             {
-                return await StartOnceAsync(chatClient, settings, takeover);
+                return await StartOnceAsync(chatClient, settings, takeover, logs);
             }
             catch (IOException) when (takeover && attempt < 5)
             {
@@ -87,7 +90,7 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
     }
 
     private static async Task<ForagentServerHarness> StartOnceAsync(
-        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings, bool takeover)
+        IChatClient chatClient, IReadOnlyDictionary<string, string?>? settings, bool takeover, CapturingLoggerProvider? logs)
     {
         var builder = WebApplication.CreateSlimBuilder();
         // Takeover links need the address before the server starts (the
@@ -96,6 +99,12 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
         var port = takeover ? FreePort() : 0;
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         builder.Logging.ClearProviders();
+        if (logs is not null)
+        {
+            // A provider rule: the test bin's appsettings.json (Default=
+            // Information) would otherwise win over a plain minimum level.
+            builder.Logging.AddProvider(logs).AddFilter<CapturingLoggerProvider>(null, LogLevel.Trace);
+        }
         var config = new Dictionary<string, string?>
         {
             [$"ApiKeys:{ApiKey}:CallerId"] = CallerId,
@@ -379,6 +388,13 @@ internal sealed class BlockingChatClient : IChatClient
 internal sealed class RecordingHandler : DelegatingHandler
 {
     private readonly List<string> _bodies = [];
+    private readonly List<string> _responses = [];
+
+    /// <summary>Only what the server sent back.</summary>
+    public IReadOnlyList<string> Responses
+    {
+        get { lock (_bodies) return [.. _responses]; }
+    }
 
     public IReadOnlyList<string> Bodies
     {
@@ -391,7 +407,10 @@ internal sealed class RecordingHandler : DelegatingHandler
             Add(await request.Content.ReadAsStringAsync(cancellationToken));
         var response = await base.SendAsync(request, cancellationToken);
         await response.Content.LoadIntoBufferAsync(cancellationToken);
-        Add(await response.Content.ReadAsStringAsync(cancellationToken));
+        var text = await response.Content.ReadAsStringAsync(cancellationToken);
+        Add(text);
+        lock (_bodies)
+            _responses.Add(text);
         return response;
     }
 

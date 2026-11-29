@@ -12,22 +12,25 @@ namespace Foragent.Credentials;
 public sealed class InMemoryCredentialBroker(
     IOptionsMonitor<InMemoryCredentialBrokerOptions> options) : ICredentialBroker, ICredentialCatalog
 {
-    public Task<IReadOnlyList<CredentialDescriptor>> ListAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<CredentialDescriptor>> ListAsync(string tenantId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         IReadOnlyList<CredentialDescriptor> list = [.. options.CurrentValue.Credentials
-            .Where(kvp => IsConfigured(kvp.Value))
+            .Where(kvp => IsConfigured(kvp.Value) && IsVisibleTo(kvp.Value, tenantId))
             .OrderBy(kvp => kvp.Key, StringComparer.Ordinal)
             .Select(kvp => new CredentialDescriptor(kvp.Key, kvp.Value.Kind))];
         return Task.FromResult(list);
     }
 
     public Task<CredentialReference> ResolveAsync(
-        string credentialId, CancellationToken cancellationToken = default)
+        string tenantId, string credentialId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = options.CurrentValue;
-        if (!snapshot.Credentials.TryGetValue(credentialId, out var entry) || !IsConfigured(entry))
+        // Another tenant's id answers exactly like an unknown one (spec §7.5).
+        if (!snapshot.Credentials.TryGetValue(credentialId, out var entry)
+            || !IsConfigured(entry)
+            || !IsVisibleTo(entry, tenantId))
             throw new CredentialNotFoundException(credentialId);
 
         // Config binding is text-native (appsettings / user-secrets / env vars
@@ -39,12 +42,12 @@ public sealed class InMemoryCredentialBroker(
             credentialId,
             entry.Kind,
             entry.Values,
-            [.. entry.Hosts.SelectMany(SplitList)],
-            [.. entry.Tenants.SelectMany(SplitList)]));
+            [.. entry.Hosts.SelectMany(CredentialTenancy.SplitList)],
+            [.. entry.Tenants.SelectMany(CredentialTenancy.SplitList)]));
     }
 
-    private static IEnumerable<string> SplitList(string items) =>
-        items.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    private static bool IsVisibleTo(InMemoryCredentialEntry entry, string tenantId) =>
+        CredentialTenancy.IsVisibleTo(entry.Tenants.SelectMany(CredentialTenancy.SplitList), tenantId);
 
     /// <summary>
     /// An entry with no non-empty value isn't a usable credential. Config
@@ -74,9 +77,9 @@ public sealed class InMemoryCredentialEntry
     public List<string> Hosts { get; init; } = [];
 
     /// <summary>
-    /// Tenants that may have the credential typed into a page
-    /// (<c>Credentials:{id}:Tenants</c>, comma-separated or an array). See
-    /// <see cref="CredentialReference.AllowedTenants"/>.
+    /// The tenants the credential belongs to (<c>Credentials:{id}:Tenants</c>,
+    /// comma-separated or an array): only they can resolve or list it. Empty
+    /// means no one. See <see cref="CredentialReference.AllowedTenants"/>.
     /// </summary>
     public List<string> Tenants { get; init; } = [];
 }

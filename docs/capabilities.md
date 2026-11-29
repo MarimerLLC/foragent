@@ -177,7 +177,7 @@ Arguments:
 | `intent` | yes | What to accomplish, in plain language. Include any value you want back. Never put secrets here. |
 | `allowedHosts` | yes | Non-empty (§7.1). Exact hosts (`bsky.app`), subdomain wildcards (`*.example.com`, which doesn't match `example.com` itself), or `*`. Off-list navigations are aborted inside the browser context before Playwright issues the request. |
 | `url` | no | Absolute http(s) start URL; must be inside `allowedHosts`. |
-| `credentialId` | no | A credential **id** from `foragent://credentials`, never a value. Resolved inside Foragent: the planner can type its fields with `fill_credential`, and its saved session is loaded and refreshed. See [Credentials and saved sessions](#credentials-and-saved-sessions). |
+| `credentialId` | no | A credential **id** from `foragent://credentials`, never a value; another tenant's id is "not configured". Resolved inside Foragent: the planner can type its fields with `fill_credential`, and its saved session is loaded and refreshed. See [Credentials and saved sessions](#credentials-and-saved-sessions). |
 | `maxSteps` | no | Default 60, ceiling 150. Enforced tool-side; once exhausted, planner tools return "call done or fail". |
 | `maxSeconds` | no | Default 120, ceiling 600. Wall-clock, enforced with a linked cancellation token. Time spent waiting for a confirmation or a takeover doesn't count. |
 | `confirm` | no | `always` (default) or `never` (honoured only for keys that allow it). See [Confirmation](#confirmation). |
@@ -279,7 +279,7 @@ File uploads and multi-step wizards are out of scope.
 
 | URI | Content |
 |-----|---------|
-| `foragent://credentials` | `{"credentials":[{"id":"bluesky-rocky","kind":"username-password"}]}` — ids and kinds only, never values (§6.4). |
+| `foragent://credentials` | `{"credentials":[{"id":"bluesky-rocky","kind":"username-password"}]}` — ids and kinds only, never values (§6.4), and only the calling tenant's credentials (§7.5). |
 | `foragent://skills` | Site knowledge under `sites/`: name, summary, `hasSchema` (usable as `schemaRef`), and its resource URI. |
 | `foragent://skills/{+name}` | One site skill's markdown, e.g. `foragent://skills/sites/bsky-app/login`. |
 | `foragent://schemas/{+name}` | A saved form schema (`schema.json`). |

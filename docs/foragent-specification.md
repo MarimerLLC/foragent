@@ -11,7 +11,10 @@ tools; the browser becomes **interactive** — a human can take over for a
 login, captcha or 2FA step in Foragent's own browser (§5.7, §6.6), and
 Foragent confirms consequential steps itself before taking them (§5.7);
 and the "no held contexts across human waits" rule (Appendix A #20)
-becomes a **bounded hold** (§3.5).
+becomes a **bounded hold** (§3.5). Step 13 makes it deployable: a
+Kubernetes-Secrets credential broker and session store (§6.3, §6.5),
+per-tenant credential namespaces (§7.5), and sample manifests with
+NetworkPolicy (§7.2).
 
 ---
 
@@ -301,7 +304,8 @@ Foragent/
 │   ├── Foragent.Agent/              -- MCP server host (executable)
 │   ├── Foragent.Browser/            -- Playwright wrapper
 │   ├── Foragent.Capabilities/       -- Task-level capability definitions
-│   └── Foragent.Credentials/        -- ICredentialBroker abstraction
+│   ├── Foragent.Credentials/        -- ICredentialBroker abstraction + in-memory broker
+│   └── Foragent.Credentials.Kubernetes/ -- Kubernetes-Secrets broker + session store
 ├── tests/
 │   ├── Foragent.Agent.Tests/
 │   ├── Foragent.Browser.Tests/
@@ -313,7 +317,9 @@ Foragent/
 │   ├── capabilities.md
 │   └── credentials.md
 ├── deploy/
-│   └── (Dockerfile, Helm charts — added later)
+│   ├── k8s/                         -- Sample manifests (namespaces, RBAC, NetworkPolicy)
+│   └── rockbot-seed/                -- RockBot registration for the compose harness
+├── Dockerfile
 ├── .gitignore
 ├── Foragent.sln
 ├── Directory.Build.props
@@ -723,6 +729,7 @@ The credential design must minimize the blast radius and ensure that
 public interface ICredentialBroker
 {
     Task<CredentialReference> ResolveAsync(
+        string tenantId,
         string credentialId,
         CancellationToken cancellationToken = default);
 }
@@ -733,6 +740,11 @@ The calling agent passes a credential **identifier** (e.g.
 broker resolves the identifier to actual credential values inside the
 Foragent process. The values are used to authenticate the browser
 session and never leave the process.
+
+The `tenantId` is the authenticated caller's tenant, never a tool
+argument. A broker resolves a credential only for the tenants it belongs
+to (§7.5); for anyone else the id reads exactly like one that isn't
+configured. The catalog (§6.4) is scoped the same way.
 
 ### 6.3 Built-in implementations
 
@@ -747,6 +759,22 @@ Ship at least two:
 Out-of-the-box support for additional stores (Azure Key Vault, HashiCorp
 Vault, AWS Secrets Manager) may be added but is not a v1 requirement.
 External users implement `ICredentialBroker` for their own stores.
+
+**As built (step 13).** `ForagentCredentials:Broker` picks the broker:
+`InMemory` (the default; the `Credentials` config section) or
+`Kubernetes`. The Kubernetes broker (`Foragent.Credentials.Kubernetes`)
+reads every Secret labelled `foragent.dev/credential=true` in
+`ForagentCredentials:Kubernetes:Namespace`. The Secret's `data` keys are
+the credential's fields, kept as bytes; annotations carry the rest:
+`foragent.dev/id` (defaults to the Secret's name, and may contain
+slashes), `foragent.dev/kind` (default `username-password`),
+`foragent.dev/tenants` and `foragent.dev/hosts` (comma-separated, the same
+bindings as `Credentials:{id}:Tenants` and `:Hosts`). It needs only `get`
+and `list` on that namespace. The list is cached for
+`RefreshInterval` (30 s), so a new or rotated Secret needs no restart; a
+failed refresh keeps the previous list. API errors name the namespace,
+the Secret and the HTTP status only, since the client's own exception
+carries the request body.
 
 ### 6.4 Credential bootstrapping
 
@@ -793,8 +821,18 @@ separate from the read-only `ICredentialBroker`:
   another tenant's name reads as nothing. Writes go to a temp file and are
   moved into place. The key ring is at `ForagentSessions:KeysPath`
   (default `data/keys`). On Linux it is not encrypted at rest, so the
-  files are only as safe as the volume. Step 13 adds a Kubernetes
-  Secret-backed store.
+  files are only as safe as the volume.
+- **Step 13** adds a Kubernetes store (`ForagentSessions:Store=Kubernetes`):
+  one Secret per tenant and id in `ForagentSessions:Kubernetes:Namespace`,
+  named `session-` plus the same hash, labelled
+  `foragent.dev/session=true`, with the state in `data.state` and the
+  tenant, id and save time in annotations that a load checks. It is not
+  encrypted beyond what the cluster does for Secrets (enable encryption
+  at rest in etcd). A state over about 900 KiB (a Secret holds 1 MiB) is
+  not saved. The sample manifests (§7.2) give it a namespace of its own,
+  so Foragent's write access there never reaches the credentials.
+  `ForagentSessions:Store` is `File` by default when `Path` is set,
+  `Memory` otherwise.
 - An entry older than `ForagentSessions:MaxAge` (default 7 days) loads as
   nothing, so the planner logs in again. There is no proactive refresh.
 
@@ -828,9 +866,10 @@ to where and for whom it may be typed: `Credentials:{id}:Hosts` (not
 with the caller's tenant in the list. Neither comes from the caller. A
 caller's own `allowedHosts` never decide where a secret is typed, or a
 caller (or a prompt-injected agent driving it) could point the task at a
-page it controls and have the value typed there. Until per-tenant
-credential namespaces exist (§7.5), the tenant binding is what stops one
-tenant signing in with another's credential. Without both bindings the
+page it controls and have the value typed there. Since step 13 the
+tenant binding is also the credential's namespace (§7.5), so another
+tenant can't even resolve it; the check here stays as defense in depth.
+Without both bindings the
 planner is told the credential can't be typed, and signs in through a
 takeover instead. Once offered, it refuses when:
 
@@ -888,6 +927,21 @@ In Kubernetes deployments, NetworkPolicy at the pod level should
 restrict egress to allowlisted destinations. Foragent does not enforce
 this itself but ships sample manifests demonstrating the pattern.
 
+**As built (step 13).** `deploy/k8s/` holds plain manifests for
+`kubectl apply`: three namespaces (`foragent` for the pod, its config
+Secret and data volume; `foragent-credentials`, read-only to Foragent;
+`foragent-sessions`, read-write), a service account with one Role in each
+Secret namespace and none in its own, a one-replica `Recreate` deployment
+(non-root, read-only root filesystem, a memory-backed `/dev/shm` for
+Chromium), and a default-deny NetworkPolicy. Ingress is allowed from the
+callers' namespaces and from the takeover proxy; egress to DNS, the API
+server and ports 80/443 on the public internet, excluding private,
+link-local (cloud metadata) and CGNAT ranges. NetworkPolicy matches IPs,
+not host names, so it can't narrow egress to a task's sites; that needs an
+FQDN-aware CNI policy, and the per-task allowlist (§7.1) remains the real
+boundary. The takeover view (§5.7) is exposed on the tailnet only, at
+`/takeover`, through the Tailscale operator.
+
 ### 7.3 Prohibited capabilities
 
 Some browser actions are out of scope at the project level, regardless
@@ -930,7 +984,17 @@ OAuth replaces it later, with the same claims.
 
 - Browser contexts are per-task; cross-task contamination is impossible.
 - Credential namespaces are per-tenant. A tenant's broker queries are
-  scoped to its own credential namespace.
+  scoped to its own credential namespace. **As built (step 13):** a
+  credential's namespace is the list of tenants the operator bound it to
+  (`Credentials:{id}:Tenants`, or the `foragent.dev/tenants` annotation).
+  `ResolveAsync(tenantId, id)` and the catalog see only the caller's
+  credentials, and another tenant's id reads exactly like an unknown one
+  in every tool and in `foragent://credentials`. The match is exact
+  (tenants that differ by case or separators are different tenants), a
+  credential with no tenants belongs to no one, and `*` is not a
+  wildcard. Credential ids stay global, so two tenants each needing a
+  Bluesky credential use two ids. Saved sessions are keyed by tenant
+  too (§6.5).
 - Audit logs are per-tenant.
 
 Multi-tenant from day one even if RockBot is the only initial tenant.
@@ -1085,9 +1149,14 @@ hard design questions until usage forces them.
     bound to the credential's hosts and to password inputs, with takeover
     as the fallback (§6.6). A client without URL-mode elicitation gets a
     clean `rejected`.
-13. **Production readiness.** The Kubernetes-secrets broker (§6.3),
-    deploy manifests with NetworkPolicy egress limits (§7.2), and a
-    secret-leak test sweep across tool results, logs and traces.
+13. **Production readiness — shipped.** The Kubernetes-Secrets broker
+    (§6.3) and a Secret-backed session store (§6.5), per-tenant
+    credential namespaces (§7.5, MarimerLLC/foragent#20), sample deploy
+    manifests with NetworkPolicy egress limits (§7.2), and a secret-leak
+    test sweep: credential values, typed secrets, form secret values and
+    session cookies are searched for in every MCP body, log record (all
+    levels), trace and file Foragent writes, over the MCP test harness
+    and over the real host with real Chromium and a fake model.
 
 Each milestone produces framework feedback. Capture it in
 `docs/framework-feedback.md` — some will be small ergonomic fixes; some
@@ -1096,7 +1165,8 @@ may be "the framework should really have a concept of X."
 ### 9.2 What is explicitly out of scope for v1
 
 - Container packaging beyond a single working Dockerfile.
-- Helm charts and production k8s manifests.
+- Helm charts and production k8s manifests (step 13 ships *sample*
+  manifests, §7.2).
 - KEDA autoscaling integration.
 - Multi-tenant credential broker UIs.
 - Browser pool management (single shared Chromium per pod — §3.5).
@@ -1175,8 +1245,10 @@ These are real design questions deferred until usage forces an answer.
    than the credential broker provides, or is broker-level fine?
    *Step 12:* the file store encrypts each entry with Data Protection, but
    its key ring sits unencrypted on the same volume, so the protection is
-   the volume's. Step 13's Secret-backed store moves it to the cluster's
-   secret handling; still open whether that is enough.
+   the volume's. *Step 13:* the Kubernetes store keeps sessions as
+   Secrets in their own namespace, so they get the cluster's secret
+   handling (RBAC, and etcd encryption at rest if enabled), the same as
+   credentials. Still open whether that is enough.
 4. **Capability versioning.** When a capability's contract changes, how
    is that signalled to callers? In v0.3 the tool's input and output
    schemas are the contract, and MCP clients re-read them through
@@ -1218,10 +1290,10 @@ need to be revisited.
 | 6 | Standalone project, separate from RockBot repo | Forces clean API boundary; validates RockBot as a framework rather than a single-app codebase. |
 | 7 | Foragent depends on RockBot framework via versioned NuGet | Forces real release discipline on the framework side. |
 | 8 | Credentials by reference, never by value | Calling agent never sees credential contents; minimizes blast radius from prompt injection or log exfiltration. |
-| 9 | ICredentialBroker is pluggable; ship in-memory + k8s-secrets | Most users want different secret stores; abstraction lets them bring their own. |
-| 10 | Storage state persisted as credential-class secret. **Step 12:** in a writable `IStorageStateStore` keyed by tenant and `credentialId` (in memory, or Data Protection-encrypted files), not through the read-only broker. | Avoids repeated logins and 2FA challenges; same security model as raw credentials. A separate store keeps `ICredentialBroker` read-only, so backends that can't be written to still work. |
+| 9 | ICredentialBroker is pluggable; ship in-memory + k8s-secrets. **Step 13:** the Kubernetes broker reads labelled Secrets in one namespace, with id, kind, hosts and tenants as annotations, in its own package so the core doesn't take the Kubernetes client. | Most users want different secret stores; abstraction lets them bring their own. |
+| 10 | Storage state persisted as credential-class secret. **Step 12:** in a writable `IStorageStateStore` keyed by tenant and `credentialId` (in memory, or Data Protection-encrypted files), not through the read-only broker. **Step 13:** a Kubernetes store keeps each session as a Secret in a namespace of its own. | Avoids repeated logins and 2FA challenges; same security model as raw credentials. A separate store keeps `ICredentialBroker` read-only, so backends that can't be written to still work. |
 | 11 | 2FA handled by a human in the loop, not stored TOTP. **Amended in v0.3:** the human completes the step in a takeover of Foragent's browser (#24), not by passing the code through the caller via `input-required`. **Step 12:** passwords are typed by a `fill_credential` tool the model calls by field name, bound to the credential's hosts and to password inputs; takeover is the fallback. | Storing TOTP defeats 2FA; human-in-loop preserves the security property. The takeover also keeps the code out of the caller's model and logs. |
-| 12 | Multi-tenant from day one, even with one tenant | Designing for multi-tenant later is painful; designing for it and having one tenant is easy. |
+| 12 | Multi-tenant from day one, even with one tenant. **Step 13:** credential resolution and the catalog are tenant-scoped (#26). | Designing for multi-tenant later is painful; designing for it and having one tenant is easy. |
 | 13 | MIT license | Matches CSLA and the broader .NET OSS ecosystem. |
 | 14 | .NET 10, C# latest | Current stable .NET as of project start. |
 | 15 | Name: Foragent | Distinctive, self-explaining, available domains, no dev-tools collision. |
@@ -1235,3 +1307,5 @@ need to be revisited.
 | 23 | Foragent confirms consequential steps itself, with a per-call `confirm` policy (`always` default; `never` only for callers explicitly allowed). Step 11: the planner calls a `confirm` tool before a consequential click, and `click` refuses one the classifier flags without a fresh approval. | The caller's gate approves the intent of the `browser_task` call; the irreversible click happens later inside Foragent's loop. Only Foragent sees the concrete payload at that moment. The planner rule is the control; the click-side check is a backstop. §7.3 stays absolute. |
 | 24 | Login, captcha and 2FA walls are handled by a URL-mode elicitation to a takeover of Foragent's own browser. **Step 12:** the link is claimed by the first browser that runs the page (its script POSTs a claim and gets an HttpOnly, SameSite=Strict cookie; a plain GET, such as a link preview, claims nothing); a client without URL-mode elicitation gets `rejected`, never a form-mode fallback carrying the link. | The human's password or code goes straight into Foragent's browser, never through the caller, a model or a tool argument. The one-time URL is bound to the task and caller. The resulting session is persisted (#10) so the takeover isn't repeated. A form answer may come from a model, so a link in a form would land in its context. |
 | 25 | Bounded hold for in-task human waits: `HoldTimeout` (default 10 min), `MaxHeldContexts` per pod, `storageState` exported before waiting, resumable failure on timeout. Step 11: the resumable failure is status `suspended` with a tenant-scoped `sessionRef`, passed back as an argument. | Takeover and confirmation need a live context while a human responds. Bounding the wait keeps Chromium memory and isolation (§3.5–3.6) under control; saved state makes a timeout recoverable instead of lost. |
+| 26 | Per-tenant credential namespaces: a credential belongs to the tenants the operator bound it to, and resolution and the catalog are scoped to the caller's tenant. Another tenant's id reads like an unknown id; no tenants means no one; `*` is not a wildcard; ids stay global. (Step 13, MarimerLLC/foragent#20.) | The step-12 tenant binding already said who a credential is for; making it the namespace needs no new config shape (env-var ids stay single-segment) and closes the existence oracle a tenant-unscoped catalog left open. Global ids keep the config flat; a tenant-prefixed shape can come later if tenants need the same id. |
+| 27 | Kubernetes deployments use three namespaces: the pod, credential Secrets (read-only to Foragent) and saved-session Secrets (read-write). | Kubernetes RBAC grants Secret access per namespace, not per label, and `list` returns data. Separate namespaces are the only way to let Foragent write sessions without being able to change credentials or its own config. |

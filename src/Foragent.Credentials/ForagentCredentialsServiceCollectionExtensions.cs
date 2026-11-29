@@ -8,9 +8,10 @@ public static class ForagentCredentialsServiceCollectionExtensions
     /// <summary>
     /// Registers the in-memory credential broker as the default
     /// <see cref="ICredentialBroker"/>, bound to the supplied config section
-    /// (commonly <c>Credentials</c>). Production deployments should replace
-    /// this with a k8s-secrets / vault broker before opening the agent to
-    /// real callers; see spec §6.3 and docs/framework-feedback.md step 4.
+    /// (commonly <c>Credentials</c>). Dev/test only (spec §6.3): deployments
+    /// replace it with the Kubernetes broker
+    /// (<c>AddForagentKubernetesCredentials</c>, Foragent.Credentials.Kubernetes)
+    /// or their own.
     /// </summary>
     public static IServiceCollection AddForagentCredentials(
         this IServiceCollection services,

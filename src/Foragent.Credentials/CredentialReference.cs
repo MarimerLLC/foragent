@@ -69,10 +69,9 @@ public sealed class CredentialReference
     public IReadOnlyList<string> AllowedHosts { get; }
 
     /// <summary>
-    /// Tenants allowed to have this credential typed into a page, set by the
-    /// operator. Empty means none. Until per-tenant credential namespaces
-    /// exist, this is what stops one tenant signing in with another's
-    /// credential. Not secret.
+    /// The tenants this credential belongs to, set by the operator: its
+    /// namespace (spec §7.5, <see cref="CredentialTenancy"/>). Brokers resolve
+    /// and list it only for these tenants; empty means no one. Not secret.
     /// </summary>
     public IReadOnlyList<string> AllowedTenants { get; }
 
@@ -94,7 +93,10 @@ public sealed class CredentialReference
             reason = $"credential '{Id}' lists '*' as a host, which would let it be typed anywhere";
             return false;
         }
-        if (!AllowedTenants.Contains(tenantId, StringComparer.Ordinal))
+        // Implied by resolution (a broker resolves a credential only for its
+        // own tenants); checked again so a broker bug can't type a secret for
+        // the wrong tenant.
+        if (!CredentialTenancy.IsVisibleTo(AllowedTenants, tenantId))
         {
             reason = $"credential '{Id}' is not bound to this caller's tenant (Credentials:{Id}:Tenants)";
             return false;

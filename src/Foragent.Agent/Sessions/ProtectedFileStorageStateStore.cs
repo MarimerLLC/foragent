@@ -23,8 +23,8 @@ namespace Foragent.Agent.Sessions;
 /// </para>
 /// <para>
 /// The Data Protection key ring sits on the same volume and, on Linux, is not
-/// encrypted at rest: the files are only as safe as the volume. Step 13 moves
-/// saved sessions to Kubernetes Secrets.
+/// encrypted at rest: the files are only as safe as the volume. In Kubernetes,
+/// use the Secret-backed store instead (<c>ForagentSessions:Store=Kubernetes</c>).
 /// </para>
 /// </remarks>
 public sealed class ProtectedFileStorageStateStore : IStorageStateStore
@@ -132,12 +132,8 @@ public sealed class ProtectedFileStorageStateStore : IStorageStateStore
     /// The file for a tenant and credential: SHA-256 over both, with lengths
     /// so different splits of the same characters can't collide.
     /// </summary>
-    internal string FileFor(string tenantId, string credentialId)
-    {
-        var key = $"{tenantId.Length}:{tenantId}|{credentialId.Length}:{credentialId}";
-        var name = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
-        return System.IO.Path.Combine(_directory, name + ".session");
-    }
+    internal string FileFor(string tenantId, string credentialId) =>
+        System.IO.Path.Combine(_directory, StorageStateKey.For(tenantId, credentialId) + ".session");
 
     private static void TryDelete(string file)
     {

@@ -1,0 +1,12 @@
+# Skills, long-term memory and the framework's tool-call log (spec §5.6).
+# Saved sessions are not here: they are Secrets in foragent-sessions.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: foragent-data
+  namespace: foragent
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi

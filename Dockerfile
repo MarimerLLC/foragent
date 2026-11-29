@@ -32,10 +32,13 @@ RUN dotnet exec \
       --depsfile Foragent.Agent.deps.json \
       Microsoft.Playwright.dll install chromium --with-deps
 
-RUN useradd --create-home --shell /bin/bash foragent \
+# A fixed uid/gid, so Kubernetes' runAsUser/fsGroup (deploy/k8s) match the
+# image's user and the data volume is writable without an init container.
+RUN groupadd --gid 10001 foragent \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash foragent \
     && mkdir -p /data && chown -R foragent:foragent /data /app
 
-USER foragent
+USER 10001:10001
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "Foragent.Agent.dll"]

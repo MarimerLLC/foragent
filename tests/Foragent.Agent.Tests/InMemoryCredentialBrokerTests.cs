@@ -18,6 +18,7 @@ public class InMemoryCredentialBrokerTests
                 ["rockbot/social/bluesky-rocky"] = new InMemoryCredentialEntry
                 {
                     Kind = "username-password",
+                    Tenants = ["rockbot"],
                     Values = new()
                     {
                         ["identifier"] = "rocky.bsky.social",
@@ -28,7 +29,7 @@ public class InMemoryCredentialBrokerTests
         });
         var broker = new InMemoryCredentialBroker(Monitor(options));
 
-        var cred = await broker.ResolveAsync("rockbot/social/bluesky-rocky");
+        var cred = await broker.ResolveAsync("rockbot", "rockbot/social/bluesky-rocky");
 
         Assert.Equal("rockbot/social/bluesky-rocky", cred.Id);
         Assert.Equal("username-password", cred.Kind);
@@ -53,12 +54,78 @@ public class InMemoryCredentialBrokerTests
         var broker = new ServiceCollection().AddForagentCredentials(configuration)
             .BuildServiceProvider().GetRequiredService<ICredentialBroker>();
 
-        Assert.Equal(["a.example", "*.b.example"], (await broker.ResolveAsync("comma")).AllowedHosts);
-        Assert.Equal(["c.example", "d.example"], (await broker.ResolveAsync("array")).AllowedHosts);
-        Assert.Empty((await broker.ResolveAsync("none")).AllowedHosts);
-        Assert.Equal(["tenant-a", "tenant-b"], (await broker.ResolveAsync("comma")).AllowedTenants);
-        Assert.Equal(["tenant-c"], (await broker.ResolveAsync("array")).AllowedTenants);
-        Assert.Empty((await broker.ResolveAsync("none")).AllowedTenants);
+        Assert.Equal(["a.example", "*.b.example"], (await broker.ResolveAsync("tenant-a", "comma")).AllowedHosts);
+        Assert.Equal(["c.example", "d.example"], (await broker.ResolveAsync("tenant-c", "array")).AllowedHosts);
+        Assert.Equal(["tenant-a", "tenant-b"], (await broker.ResolveAsync("tenant-a", "comma")).AllowedTenants);
+        Assert.Equal(["tenant-a", "tenant-b"], (await broker.ResolveAsync("tenant-b", "comma")).AllowedTenants);
+        Assert.Equal(["tenant-c"], (await broker.ResolveAsync("tenant-c", "array")).AllowedTenants);
+        // No tenants: it belongs to no one, so no one can resolve it.
+        await Assert.ThrowsAsync<CredentialNotFoundException>(() => broker.ResolveAsync("tenant-a", "none"));
+    }
+
+    [Fact]
+    public async Task AnotherTenantsCredential_ReadsExactlyLikeAnUnknownId()
+    {
+        var broker = TenantBroker();
+
+        var foreign = await Assert.ThrowsAsync<CredentialNotFoundException>(() => broker.ResolveAsync("tenant-b", "a-site"));
+        var unknown = await Assert.ThrowsAsync<CredentialNotFoundException>(() => broker.ResolveAsync("tenant-b", "no-such-id"));
+
+        Assert.Equal("a-site", foreign.CredentialId);
+        Assert.Equal(unknown.Message.Replace("no-such-id", "a-site"), foreign.Message);
+        Assert.DoesNotContain("tenant", foreign.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("a-site", (await broker.ResolveAsync("tenant-a", "a-site")).Id);
+    }
+
+    [Fact]
+    public async Task Catalog_ListsOnlyTheCallersNamespace()
+    {
+        var broker = TenantBroker();
+
+        Assert.Equal(["a-site", "shared"], (await broker.ListAsync("tenant-a")).Select(c => c.Id));
+        Assert.Equal(["b-site", "shared"], (await broker.ListAsync("tenant-b")).Select(c => c.Id));
+        Assert.Empty(await broker.ListAsync("tenant-c"));
+    }
+
+    [Theory]
+    [InlineData("Tenant-A")] // case
+    [InlineData("tenant_a")] // separator
+    [InlineData("tenant-a ")] // trailing space
+    [InlineData("tenanta")]
+    [InlineData("")]
+    [InlineData("*")]
+    public async Task TenantsDifferingByCaseOrSeparators_DoNotCollide(string tenant)
+    {
+        var broker = TenantBroker();
+
+        await Assert.ThrowsAsync<CredentialNotFoundException>(() => broker.ResolveAsync(tenant, "a-site"));
+        Assert.DoesNotContain(await broker.ListAsync(tenant), c => c.Id == "a-site");
+    }
+
+    [Fact]
+    public async Task StarTenant_IsNotAWildcard()
+    {
+        var broker = TenantBroker();
+
+        await Assert.ThrowsAsync<CredentialNotFoundException>(() => broker.ResolveAsync("tenant-a", "star"));
+        Assert.DoesNotContain(await broker.ListAsync("tenant-a"), c => c.Id == "star");
+    }
+
+    private static InMemoryCredentialBroker TenantBroker()
+    {
+        static InMemoryCredentialEntry Entry(params string[] tenants) =>
+            new() { Values = new() { ["password"] = "secret-value" }, Tenants = [.. tenants] };
+        return new InMemoryCredentialBroker(Monitor(Options.Create(new InMemoryCredentialBrokerOptions
+        {
+            Credentials = new()
+            {
+                ["a-site"] = Entry("tenant-a"),
+                ["b-site"] = Entry("tenant-b"),
+                ["shared"] = Entry("tenant-a, tenant-b"),
+                ["star"] = Entry("*"),
+                ["orphan"] = Entry(),
+            },
+        })));
     }
 
     [Theory]
@@ -82,7 +149,7 @@ public class InMemoryCredentialBrokerTests
         var broker = new InMemoryCredentialBroker(Monitor(Options.Create(new InMemoryCredentialBrokerOptions())));
 
         var ex = await Assert.ThrowsAsync<CredentialNotFoundException>(
-            () => broker.ResolveAsync("missing/id"));
+            () => broker.ResolveAsync("rockbot", "missing/id"));
 
         Assert.Equal("missing/id", ex.CredentialId);
         Assert.DoesNotContain("password", ex.Message, StringComparison.OrdinalIgnoreCase);
@@ -160,6 +227,8 @@ public class InMemoryCredentialBrokerTests
                 ["Credentials:rockbot/social/bluesky-rocky:Values:password"] = "app-pass-xyz",
                 ["Credentials:flat-id:Kind"] = "api-token",
                 ["Credentials:flat-id:Values:token"] = "tok",
+                ["Credentials:rockbot/social/bluesky-rocky:Tenants"] = "rockbot",
+                ["Credentials:flat-id:Tenants:0"] = "rockbot",
             })
             .Build();
         using var services = new ServiceCollection()
@@ -167,13 +236,13 @@ public class InMemoryCredentialBrokerTests
             .BuildServiceProvider();
 
         var broker = services.GetRequiredService<ICredentialBroker>();
-        var cred = await broker.ResolveAsync("rockbot/social/bluesky-rocky");
+        var cred = await broker.ResolveAsync("rockbot", "rockbot/social/bluesky-rocky");
         Assert.Equal("username-password", cred.Kind);
         Assert.Equal("app-pass-xyz", cred.RequireText("password"));
 
         var catalog = services.GetRequiredService<ICredentialCatalog>();
         Assert.Same(broker, catalog);
-        var list = await catalog.ListAsync();
+        var list = await catalog.ListAsync("rockbot");
         Assert.Equal(
             [new CredentialDescriptor("flat-id", "api-token"), new CredentialDescriptor("rockbot/social/bluesky-rocky", "username-password")],
             list);
@@ -190,15 +259,16 @@ public class InMemoryCredentialBrokerTests
                 ["Credentials:bluesky-rocky:Kind"] = "username-password",
                 ["Credentials:bluesky-rocky:Values:identifier"] = "",
                 ["Credentials:bluesky-rocky:Values:password"] = "",
+                ["Credentials:bluesky-rocky:Tenants"] = "rockbot",
             })
             .Build();
         using var services = new ServiceCollection()
             .AddForagentCredentials(config)
             .BuildServiceProvider();
 
-        Assert.Empty(await services.GetRequiredService<ICredentialCatalog>().ListAsync());
+        Assert.Empty(await services.GetRequiredService<ICredentialCatalog>().ListAsync("rockbot"));
         await Assert.ThrowsAsync<CredentialNotFoundException>(
-            () => services.GetRequiredService<ICredentialBroker>().ResolveAsync("bluesky-rocky"));
+            () => services.GetRequiredService<ICredentialBroker>().ResolveAsync("rockbot", "bluesky-rocky"));
     }
 
     private static IOptionsMonitor<T> Monitor<T>(IOptions<T> options) where T : class =>

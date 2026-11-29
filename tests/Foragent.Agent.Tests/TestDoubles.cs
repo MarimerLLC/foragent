@@ -165,7 +165,7 @@ internal static class TestStores
 /// <summary>A credential broker over a fixed set of credentials.</summary>
 internal sealed class TestCredentialBroker(params CredentialReference[] credentials) : ICredentialBroker
 {
-    public Task<CredentialReference> ResolveAsync(string credentialId, CancellationToken cancellationToken = default) =>
+    public Task<CredentialReference> ResolveAsync(string tenantId, string credentialId, CancellationToken cancellationToken = default) =>
         credentials.FirstOrDefault(c => c.Id == credentialId) is { } found
             ? Task.FromResult(found)
             : throw new CredentialNotFoundException(credentialId);
