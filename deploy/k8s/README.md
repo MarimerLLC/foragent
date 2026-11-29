@@ -121,22 +121,41 @@ WebSocket upgrades. `60-takeover-ingress.yaml` exposes only `/takeover` on
 the tailnet through the Tailscale operator, with Funnel off. Any other
 HTTPS ingress that passes WebSockets works too.
 
+If the ingress never gets an address, check the operator's log. A tailnet
+policy that doesn't let the operator own its default tag (`tag:k8s`) fails
+with "requested tags [tag:k8s] are invalid or not permitted"; set the
+`tailscale.com/tags` annotation to a tag it may use (commented in the file).
+The first request after the proxy starts can take half a minute while it
+gets its TLS certificate.
+
 ## Registering with RockBot
 
-In RockBot's `mcp.json`:
+Add the API key from `config.secret.yaml` to the RockBot agent's Secret as
+`FORAGENT_API_KEY` (it loads that Secret with `envFrom`, so restart the agent
+afterwards), then add this entry to RockBot's `mcp.json` on its data volume
+(see RockBot's `docs/foragent-browser.md`):
 
 ```json
 {
   "mcpServers": {
     "foragent": {
-      "type": "streamable-http",
+      "type": "http",
       "url": "http://foragent.foragent.svc.cluster.local:8080/mcp",
-      "headers": { "X-Api-Key": "<the key from config.secret.yaml>" },
-      "tasks": true
+      "transportMode": "streamable-http",
+      "headers": { "X-Api-Key": "${FORAGENT_API_KEY}" },
+      "tasks": true,
+      "toolTimeoutMs": 120000,
+      "elicitation": { "mode": "auto", "url": true }
     }
   }
 }
 ```
+
+`${FORAGENT_API_KEY}` is read from the agent's environment, so the key never
+sits in `mcp.json`. `elicitation.url: true` lets Foragent send takeover links;
+without it RockBot declines them and a login that needs the user can't finish.
+The bridge reloads `mcp.json` on its own and logs `Connected to MCP server
+foragent (impl=Foragent v…) with 3 tools`.
 
 RockBot's namespace must be allowed in `50-networkpolicy.yaml` (`rockbot` is
 the default).
