@@ -68,7 +68,8 @@ public sealed class BrowserTaskCapability(
 
     /// <summary>
     /// The system prompt. <c>fill_credential</c> is described only when the
-    /// task has a credential, because only then is the tool offered.
+    /// task has a credential that may be typed, because only then is the tool
+    /// offered.
     /// </summary>
     internal static string BuildSystemPrompt(bool hasCredential)
     {
@@ -118,6 +119,20 @@ public sealed class BrowserTaskCapability(
             }
         }
 
+        // Typing a credential's values into a page is allowed only where the
+        // operator said: hosts it is bound to, for tenants it is bound to.
+        // The caller's own allowedHosts never decide where a secret goes, or
+        // a caller (or a prompt-injected agent) could send it to its own page.
+        CredentialReference? typable = null;
+        string? notTypableReason = null;
+        if (credential is not null)
+        {
+            if (credential.CanBeTypedFor(caller.TenantId, out notTypableReason))
+                typable = credential;
+            else
+                logger.LogWarning("browser_task: fill_credential not offered: {Reason}", notTypableReason);
+        }
+
         // A sessionRef is newer than the saved session, so it wins; otherwise
         // a session saved for this tenant and credential seeds the browser.
         var savedSessionLoaded = false;
@@ -157,13 +172,13 @@ public sealed class BrowserTaskCapability(
                 confirmationGate, takeoverGate, savedSessions, session, caller, input.Confirm, budget,
                 input.CredentialId, ct);
             var tools = new BrowserTaskTools(
-                page, state, input.Allowlist, interaction, context, credential, logger).BuildFunctions();
+                page, state, input.Allowlist, interaction, context, typable, logger).BuildFunctions();
 
             var primingText = await priming.BuildAsync(input.Intent, input.Allowlist, linkedCts.Token);
             var messages = new List<ChatMessage>
             {
-                new(ChatRole.System, BuildSystemPrompt(credential is not null)),
-                new(ChatRole.User, BuildUserPrompt(input, credential, savedSessionLoaded, primingText))
+                new(ChatRole.System, BuildSystemPrompt(typable is not null)),
+                new(ChatRole.User, BuildUserPrompt(input, typable, credential is not null, savedSessionLoaded, primingText))
             };
 
             var options = new ChatOptions
@@ -215,7 +230,8 @@ public sealed class BrowserTaskCapability(
     }
 
     private static string BuildUserPrompt(
-        BrowserTaskInput input, CredentialReference? credential, bool savedSessionLoaded, string? primingText)
+        BrowserTaskInput input, CredentialReference? credential, bool credentialGiven, bool savedSessionLoaded,
+        string? primingText)
     {
         var sb = new StringBuilder();
         sb.Append("Intent: ").AppendLine(input.Intent);
@@ -229,6 +245,10 @@ public sealed class BrowserTaskCapability(
             sb.Append("A credential is available for signing in. Its fields: ")
               .Append(string.Join(", ", credential.Values.Keys.Order(StringComparer.Ordinal)))
               .AppendLine(". Use fill_credential(ref, field) to type them; you never see the values.");
+        }
+        else if (credentialGiven)
+        {
+            sb.AppendLine("A credential id was given, but it can't be typed for this task. If you need to sign in, call request_takeover so the human does it.");
         }
         if (savedSessionLoaded)
             sb.AppendLine("A saved session for this credential was loaded; check whether you are already signed in before logging in.");

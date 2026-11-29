@@ -46,14 +46,19 @@ public interface ICredentialCatalog
 ```
 Credentials:{id}:Kind              = username-password
 Credentials:{id}:Values:{field}    = value
-Credentials:{id}:Hosts             = example.com,*.example.com   (optional; or Hosts:0, Hosts:1…)
+Credentials:{id}:Hosts             = example.com,*.example.com   (or Hosts:0, Hosts:1…)
+Credentials:{id}:Tenants           = tenant-a,tenant-b           (or Tenants:0, Tenants:1…)
 ```
 
-`Hosts` limits where `fill_credential` may type the credential. Without
-it, the task's `allowedHosts` apply, and `fill_credential` refuses when
-those are `*`. A password (any field other than an identifier such as
-`identifier`, `username` or `email`) only goes into a `type=password`
-input.
+`Hosts` and `Tenants` are the operator's bindings for `fill_credential`:
+the hosts the credential may be typed on (never `*`), and the tenants
+(the API key's `TenantId`, or its `CallerId` when unset) allowed to have
+it typed. Both are required: without them `fill_credential` isn't
+offered, and the planner signs in through a takeover instead. A caller's
+`allowedHosts` never stand in for `Hosts`, since the caller would then
+choose where the secret goes. A password (any field other than an
+identifier such as `identifier`, `username` or `email`) only goes into a
+`type=password` input.
 
 Populate it with user-secrets, never `appsettings.json`:
 

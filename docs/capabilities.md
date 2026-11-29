@@ -133,11 +133,13 @@ A `credentialId` does two things in `browser_task` (spec §6.5–6.6):
 - **Auto-login.** The planner gets a `fill_credential(ref, field)` tool
   and is told the credential's field names, never its values. The value
   is typed into the page without passing through the model, results,
-  progress or logs. It is refused on a host outside the credential's
-  `Credentials:{id}:Hosts` (comma-separated or an array), or, when that
-  is unset, outside the task's `allowedHosts`, which then must not be
-  `*`. The same check applies to the field's own document, so a field in
-  an iframe from another host is refused. A password (any field other than an identifier such as
+  progress or logs. It is offered only when the operator bound the
+  credential to hosts (`Credentials:{id}:Hosts`, not `*`) and to the
+  caller's tenant (`Credentials:{id}:Tenants`); otherwise the planner
+  signs in through a takeover. Your `allowedHosts` never widen where it
+  may be typed. It is refused on a host outside `Hosts`, checked for the
+  page and for the field's own document, so a field in an iframe from
+  another host is refused. A password (any field other than an identifier such as
   `identifier`, `username` or `email`) goes only into a `type=password`
   input. A "Log in" / "Sign in" click right after it needs no
   confirmation.
@@ -163,7 +165,8 @@ entry older than `ForagentSessions:MaxAge` (default 7 days) is ignored.
 | `ForagentSessions:Path` | `data/sessions` (appsettings) | Directory for encrypted saved sessions; unset keeps them in memory. |
 | `ForagentSessions:KeysPath` | `data/keys` | Data Protection key ring for the session files. Not encrypted at rest on Linux: protect the volume. |
 | `ForagentSessions:MaxAge` | `7.00:00:00` | How long a saved session is reused. |
-| `Credentials:{id}:Hosts` | unset | Hosts the credential may be typed into. |
+| `Credentials:{id}:Hosts` | unset | Hosts the credential may be typed into (not `*`). Unset: never typed. |
+| `Credentials:{id}:Tenants` | unset | Tenants allowed to have it typed. Unset: never typed. |
 
 ### `browser_task`
 

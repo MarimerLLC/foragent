@@ -820,11 +820,21 @@ planner gets a `fill_credential(ref, field)` tool, and its prompt lists
 the credential's field names (never values). The tool types one field
 into an input without the model seeing it: the value never appears in a
 model message, a tool result, progress, the task result or a log (the
-ref and field name are logged). It refuses when:
+ref and field name are logged).
 
-- the page's host isn't in the credential's own `Hosts`
-  (`Credentials:{id}:Hosts`, comma-separated or an array), or, when it has
-  none, isn't in the task's allowlist, which must then not be `*`;
+The tool is offered only when the **operator** has bound the credential
+to where and for whom it may be typed: `Credentials:{id}:Hosts` (not
+`*`) and `Credentials:{id}:Tenants`, each comma-separated or an array,
+with the caller's tenant in the list. Neither comes from the caller. A
+caller's own `allowedHosts` never decide where a secret is typed, or a
+caller (or a prompt-injected agent driving it) could point the task at a
+page it controls and have the value typed there. Until per-tenant
+credential namespaces exist (§7.5), the tenant binding is what stops one
+tenant signing in with another's credential. Without both bindings the
+planner is told the credential can't be typed, and signs in through a
+takeover instead. Once offered, it refuses when:
+
+- the page's host isn't in the credential's `Hosts`;
 - the same holds for the field's own document: refs reach into iframes,
   so a field in a frame from another host (or an `about:` frame) is
   refused even on an allowed page;

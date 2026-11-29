@@ -117,6 +117,12 @@ services:
       # FORAGENT_BLUESKY_* variables unset to disable: an entry with only empty
       # values is treated as not configured, so it isn't listed or resolvable.
       Credentials__bluesky-rocky__Kind: username-password
+      # Where fill_credential may type it, and for whom (the caller's tenant;
+      # the RockBot key's CallerId above). Without both, the planner can't
+      # type it at all and falls back to a takeover; a caller's own
+      # allowedHosts never decide where a secret goes.
+      Credentials__bluesky-rocky__Hosts: bsky.app,*.bsky.app,bsky.social
+      Credentials__bluesky-rocky__Tenants: RockBot
       Credentials__bluesky-rocky__Values__identifier: ${FORAGENT_BLUESKY_IDENTIFIER:-}
       Credentials__bluesky-rocky__Values__password: ${FORAGENT_BLUESKY_APP_PASSWORD:-}
     volumes:

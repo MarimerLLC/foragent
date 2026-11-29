@@ -105,6 +105,10 @@ internal sealed class ForagentServerHarness : IAsyncDisposable
             [$"Credentials:{CanaryCredentialId}:Kind"] = "username-password",
             [$"Credentials:{CanaryCredentialId}:Values:identifier"] = "someone",
             [$"Credentials:{CanaryCredentialId}:Values:password"] = CanarySecret,
+            // fill_credential needs the operator's bindings: where it may be
+            // typed, and for whom (the caller id doubles as its tenant).
+            [$"Credentials:{CanaryCredentialId}:Hosts"] = "social.example",
+            [$"Credentials:{CanaryCredentialId}:Tenants"] = CallerId,
         };
         if (takeover)
             config["Takeover:PublicBaseUrl"] = $"http://127.0.0.1:{port}";

@@ -26,12 +26,15 @@ public static class ForagentCredentialsServiceCollectionExtensions
             .Configure(opts =>
             {
                 section.Bind(opts.Credentials);
-                // Hosts may be one comma-separated value ("a.com,b.com"),
-                // which the binder can't put into a list; add it by hand.
+                // Hosts and Tenants may each be one comma-separated value
+                // ("a.com,b.com"), which the binder can't put into a list;
+                // add it by hand.
                 foreach (var (id, entry) in opts.Credentials)
                 {
                     if (section.GetSection(id).GetSection("Hosts").Value is { Length: > 0 } hosts)
                         entry.Hosts.Add(hosts);
+                    if (section.GetSection(id).GetSection("Tenants").Value is { Length: > 0 } tenants)
+                        entry.Tenants.Add(tenants);
                 }
             });
         services.AddSingleton<Microsoft.Extensions.Options.IOptionsChangeTokenSource<InMemoryCredentialBrokerOptions>>(

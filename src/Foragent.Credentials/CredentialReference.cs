@@ -31,12 +31,14 @@ public sealed class CredentialReference
         string id,
         string kind,
         IReadOnlyDictionary<string, ReadOnlyMemory<byte>> values,
-        IReadOnlyList<string>? allowedHosts = null)
+        IReadOnlyList<string>? allowedHosts = null,
+        IReadOnlyList<string>? allowedTenants = null)
     {
         Id = id;
         Kind = kind;
         Values = values;
         AllowedHosts = allowedHosts ?? [];
+        AllowedTenants = allowedTenants ?? [];
     }
 
     /// <summary>
@@ -49,21 +51,57 @@ public sealed class CredentialReference
         string id,
         string kind,
         IReadOnlyDictionary<string, string> values,
-        IReadOnlyList<string>? allowedHosts = null)
+        IReadOnlyList<string>? allowedHosts = null,
+        IReadOnlyList<string>? allowedTenants = null)
     {
         var encoded = new Dictionary<string, ReadOnlyMemory<byte>>(values.Count, StringComparer.Ordinal);
         foreach (var kvp in values)
             encoded[kvp.Key] = Encoding.UTF8.GetBytes(kvp.Value);
-        return new CredentialReference(id, kind, encoded, allowedHosts);
+        return new CredentialReference(id, kind, encoded, allowedHosts, allowedTenants);
     }
 
     /// <summary>
     /// Host patterns (<c>example.com</c>, <c>*.example.com</c>) this credential
-    /// may be typed into. Empty means "the task's allowlist", which must then
-    /// not be <c>*</c>. Not secret: ids and hosts are configuration, not
-    /// credential material.
+    /// may be typed into, set by the operator. Empty means it is never typed
+    /// into a page: a caller's own allowlist is not a substitute, since the
+    /// caller would then choose where the secret goes. Not secret.
     /// </summary>
     public IReadOnlyList<string> AllowedHosts { get; }
+
+    /// <summary>
+    /// Tenants allowed to have this credential typed into a page, set by the
+    /// operator. Empty means none. Until per-tenant credential namespaces
+    /// exist, this is what stops one tenant signing in with another's
+    /// credential. Not secret.
+    /// </summary>
+    public IReadOnlyList<string> AllowedTenants { get; }
+
+    /// <summary>
+    /// Whether this credential's values may be typed into a page for
+    /// <paramref name="tenantId"/>: the operator bound it to at least one host
+    /// and to that tenant. Fails closed; the reason says which binding is
+    /// missing (never a value).
+    /// </summary>
+    public bool CanBeTypedFor(string tenantId, out string? reason)
+    {
+        if (AllowedHosts.Count == 0)
+        {
+            reason = $"credential '{Id}' has no allowed hosts (Credentials:{Id}:Hosts)";
+            return false;
+        }
+        if (AllowedHosts.Any(h => h.Trim() == "*"))
+        {
+            reason = $"credential '{Id}' lists '*' as a host, which would let it be typed anywhere";
+            return false;
+        }
+        if (!AllowedTenants.Contains(tenantId, StringComparer.Ordinal))
+        {
+            reason = $"credential '{Id}' is not bound to this caller's tenant (Credentials:{Id}:Tenants)";
+            return false;
+        }
+        reason = null;
+        return true;
+    }
 
     /// <summary>The opaque identifier the caller passed as <c>credentialId</c>.</summary>
     public string Id { get; }

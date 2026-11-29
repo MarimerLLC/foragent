@@ -453,23 +453,22 @@ internal sealed class BrowserTaskTools
 
     /// <summary>
     /// The credential may be typed on <paramref name="url"/>: its host is in
-    /// the credential's own hosts, or, when it has none, in the task's
-    /// allowlist, which must then not be <c>*</c>.
+    /// the hosts the operator bound the credential to. Never the task's
+    /// allowlist: the caller chooses that, and must not choose where a secret
+    /// goes.
     /// </summary>
-    private bool CredentialAllowedOn(Uri url)
-    {
-        if (!url.IsAbsoluteUri || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
-            return false;
-        if (_credential is { AllowedHosts.Count: > 0 })
-            return _credentialHosts?.IsAllowed(url) == true;
-        return !_allowlist.AllowsAnyHost && _allowlist.IsAllowed(url);
-    }
+    private bool CredentialAllowedOn(Uri url) =>
+        url.IsAbsoluteUri
+        && (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps)
+        && _credentialHosts?.IsAllowed(url) == true;
 
     private static HostAllowlist? TryParse(IReadOnlyList<string> patterns)
     {
         try
         {
-            return HostAllowlist.Parse(patterns);
+            var hosts = HostAllowlist.Parse(patterns);
+            // "*" would let a secret be typed anywhere: treat it as no binding.
+            return hosts.AllowsAnyHost ? null : hosts;
         }
         catch (ArgumentException)
         {

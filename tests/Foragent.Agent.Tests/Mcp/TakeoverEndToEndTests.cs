@@ -452,6 +452,25 @@ public class TakeoverEndToEndTests
             JsonSerializer.Serialize(model.LastMessages, AIJsonUtilities.DefaultOptions));
     }
 
+    [Fact]
+    public async Task FillCredential_ForACredentialBoundToAnotherTenant_IsNotOffered()
+    {
+        var model = new ScriptedChatClient(
+            ScriptedChatClient.ToolCall("fill_credential", new { @ref = "e2", field = "password" }),
+            ScriptedChatClient.ToolCall("done", new { summary = "gave up" }),
+            ScriptedChatClient.Text("stopping"));
+        await using var server = await StartAsync(model);
+        server.Browser.AgentPage.Descriptions["e2"] = FakeBrowserAgentPage.TextBox("Password", type: "password", path: "#pw");
+        // Another tenant's key, asking for the canary credential by id.
+        var client = await server.ConnectAsync(ForagentServerHarness.OtherApiKey);
+
+        var result = await client.CallToolAsync(ForagentTools.BrowserTaskName, Args(ForagentServerHarness.CanaryCredentialId))
+            .AsTask().WaitAsync(Timeout);
+
+        Structured(result);
+        Assert.DoesNotContain(server.Browser.AgentPage.Actions, a => a.StartsWith("type:"));
+        Assert.DoesNotContain("fill_credential", model.FirstOptions!.Tools!.Select(t => t.Name));
+    }
     private static async Task<(WebSocketMessageType Type, string Text)> ReceiveAsync(WebSocket socket)
     {
         var buffer = new byte[64 * 1024];

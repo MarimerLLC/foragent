@@ -23,10 +23,17 @@ public class BrowserTaskTakeoverTests
     private const string PasswordRef = "e2";
     private const string SignInRef = "e3";
 
-    private static CredentialReference Credential(params string[] hosts) => CredentialReference.FromText(
+    /// <summary>
+    /// The test credential, bound by default to <c>social.example</c> and the
+    /// test caller's tenant, which is what <c>fill_credential</c> needs.
+    /// </summary>
+    private static CredentialReference Credential(params string[] hosts) =>
+        Credential(hosts.Length == 0 ? ["social.example"] : hosts, [TestCaller.Default.TenantId]);
+
+    private static CredentialReference Credential(string[] hosts, string[] tenants) => CredentialReference.FromText(
         CredentialId, "username-password",
         new Dictionary<string, string> { ["identifier"] = "rocky", ["password"] = Secret },
-        hosts);
+        hosts, tenants);
 
     private static ChatResponse Call(string name, object? args = null) => ScriptedChatClient.ToolCall(name, args);
 
@@ -199,9 +206,10 @@ public class BrowserTaskTakeoverTests
     {
         // ref, field, credential hosts, task allowlist, refusal contains
         { PasswordRef, "password", ["other.example"], ["social.example"], "may not be typed on" },
-        { PasswordRef, "password", [], ["*"], "may not be typed on" },
-        { UserRef, "password", [], ["social.example"], "goes only into a password input" },
-        { PasswordRef, "pin", [], ["social.example"], "Valid fields: identifier, password" },
+        // The caller's allowlist never widens the credential's own hosts.
+        { PasswordRef, "password", ["other.example"], ["social.example", "other.example"], "may not be typed on" },
+        { UserRef, "password", ["social.example"], ["social.example"], "goes only into a password input" },
+        { PasswordRef, "pin", ["social.example"], ["social.example"], "Valid fields: identifier, password" },
     };
 
     [Theory]
@@ -269,6 +277,44 @@ public class BrowserTaskTakeoverTests
         await RunAsync(cap, new ScriptedTaskInteraction(), allowedHosts: ["*"]);
 
         Assert.Contains($"type:{PasswordRef}:{Secret.Length}", page.Actions);
+    }
+
+    public static TheoryData<string[], string[], string, string> NotTypableCases => new()
+    {
+        // credential hosts, tenants, the caller's url/allowlist host, why
+        // No hosts: the caller's own allowlist must not stand in, or it could
+        // send the secret to a page it controls.
+        { [], ["test-tenant"], "evil.example", "no hosts" },
+        // "*" binds nothing.
+        { ["*"], ["test-tenant"], "evil.example", "any host" },
+        // Bound to another tenant (or none): not this caller's to type.
+        { ["social.example"], ["other-tenant"], "social.example", "other tenant" },
+        { ["social.example"], [], "social.example", "no tenants" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NotTypableCases))]
+    public async Task FillCredential_IsNotOffered_UnlessTheOperatorBoundTheCredentialToHostsAndThisTenant(
+        string[] hosts, string[] tenants, string host, string why)
+    {
+        _ = why;
+        var (cap, page, _, scripted) = Build(
+            new BrowserTaskDeps(Credentials: new TestCredentialBroker(Credential(hosts, tenants))),
+            Call("fill_credential", new { @ref = PasswordRef, field = "password" }),
+            Call("done", new { summary = "gave up" }),
+            ScriptedChatClient.Text("stop"));
+        page.CurrentUrl = new Uri($"https://{host}/login");
+
+        var outcome = await BrowserTaskCapabilityTests.RunAsync(
+            cap, "sign in at the start url", [host], url: $"https://{host}/login",
+            credentialId: CredentialId, interaction: new ScriptedTaskInteraction());
+
+        Assert.False(outcome.IsError);
+        Assert.DoesNotContain("fill_credential", ToolNames(scripted));
+        Assert.DoesNotContain(page.Actions, a => a.StartsWith("type:"));
+        var prompt = scripted.FirstMessages.Single(m => m.Role == ChatRole.User).Text;
+        Assert.Contains("can't be typed for this task", prompt);
+        Assert.DoesNotContain("fill_credential", BrowserTaskCapability.BuildSystemPrompt(hasCredential: false));
     }
 
     [Fact]

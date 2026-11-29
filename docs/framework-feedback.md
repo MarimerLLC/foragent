@@ -1104,6 +1104,15 @@ MCP C# SDK (2.4), Playwright's CDP access, and RockBot as a caller.
   A second Chromium page plays the human on the real takeover page:
   connects under the CSP, clicks and types through the canvas, and
   presses Done.
+- **Found in the security review:** `fill_credential` first fell back to
+  the task's `allowedHosts` when a credential had no `Hosts`. The caller
+  supplies that list, so any API key (or a prompt-injected agent) could
+  point a task at its own page and have a configured password typed
+  there, and, with ids resolved tenant-unscoped, sign in with another
+  tenant's credential. It now needs the operator's `Hosts` (not `*`) and
+  `Tenants` bindings and never uses the caller's list. When per-tenant
+  credential namespaces land, `ICredentialBroker.ResolveAsync` should take
+  the tenant, and the catalog should list only that tenant's ids.
 - **Found while testing:** the page's mousedown handler focused the
   canvas before reading the pointer position. The canvas is taller than a
   laptop viewport, so the focus scrolled it, and the click landed about

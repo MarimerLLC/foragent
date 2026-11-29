@@ -47,6 +47,8 @@ public class InMemoryCredentialBrokerTests
             ["Credentials:array:Hosts:0"] = "c.example",
             ["Credentials:array:Hosts:1"] = "d.example",
             ["Credentials:none:Values:password"] = "p3",
+            ["Credentials:comma:Tenants"] = "tenant-a, tenant-b",
+            ["Credentials:array:Tenants:0"] = "tenant-c",
         }).Build();
         var broker = new ServiceCollection().AddForagentCredentials(configuration)
             .BuildServiceProvider().GetRequiredService<ICredentialBroker>();
@@ -54,6 +56,25 @@ public class InMemoryCredentialBrokerTests
         Assert.Equal(["a.example", "*.b.example"], (await broker.ResolveAsync("comma")).AllowedHosts);
         Assert.Equal(["c.example", "d.example"], (await broker.ResolveAsync("array")).AllowedHosts);
         Assert.Empty((await broker.ResolveAsync("none")).AllowedHosts);
+        Assert.Equal(["tenant-a", "tenant-b"], (await broker.ResolveAsync("comma")).AllowedTenants);
+        Assert.Equal(["tenant-c"], (await broker.ResolveAsync("array")).AllowedTenants);
+        Assert.Empty((await broker.ResolveAsync("none")).AllowedTenants);
+    }
+
+    [Theory]
+    [InlineData(new[] { "a.example" }, new[] { "t1" }, "t1", true)]
+    [InlineData(new string[0], new[] { "t1" }, "t1", false)]
+    [InlineData(new[] { "*" }, new[] { "t1" }, "t1", false)]
+    [InlineData(new[] { "a.example" }, new string[0], "t1", false)]
+    [InlineData(new[] { "a.example" }, new[] { "t1" }, "t2", false)]
+    public void CanBeTypedFor_NeedsTheOperatorsHostAndTenantBindings(string[] hosts, string[] tenants, string tenant, bool expected)
+    {
+        var cred = CredentialReference.FromText(
+            "id", "username-password", new Dictionary<string, string> { ["password"] = "secret-value" }, hosts, tenants);
+
+        Assert.Equal(expected, cred.CanBeTypedFor(tenant, out var reason));
+        Assert.Equal(expected, reason is null);
+        Assert.DoesNotContain("secret-value", reason ?? "");
     }
     [Fact]
     public async Task Throws_WhenCredentialMissing()
