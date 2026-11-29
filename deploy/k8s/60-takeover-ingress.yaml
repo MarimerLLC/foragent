@@ -15,6 +15,12 @@ metadata:
   annotations:
     tailscale.com/hostname: foragent
     tailscale.com/funnel: "false"
+    # The tag the proxy's device gets. Without it the operator asks for its
+    # default (tag:k8s); if your tailnet policy doesn't let the operator own
+    # that tag, the ingress never gets an address and the operator logs
+    # "requested tags [tag:k8s] are invalid or not permitted". Set it to a tag
+    # the operator may use, e.g.:
+    # tailscale.com/tags: tag:k8s-operator
 spec:
   ingressClassName: tailscale
   rules:
