@@ -1112,7 +1112,8 @@ MCP C# SDK (2.4), Playwright's CDP access, and RockBot as a caller.
   tenant's credential. It now needs the operator's `Hosts` (not `*`) and
   `Tenants` bindings and never uses the caller's list. When per-tenant
   credential namespaces land, `ICredentialBroker.ResolveAsync` should take
-  the tenant, and the catalog should list only that tenant's ids.
+  the tenant, and the catalog should list only that tenant's ids
+  (MarimerLLC/foragent#20).
 - **Found while testing:** the page's mousedown handler focused the
   canvas before reading the pointer position. The canvas is taller than a
   laptop viewport, so the focus scrolled it, and the click landed about

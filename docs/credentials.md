@@ -100,4 +100,4 @@ delete the `data/sessions` files (or the volume).
 
 - Kubernetes-secrets broker for production (spec §6.3, step 13), and a
   Secret-backed saved-session store.
-- Per-tenant credential namespaces (spec §7.5).
+- Per-tenant credential namespaces (spec §7.5, MarimerLLC/foragent#20).
