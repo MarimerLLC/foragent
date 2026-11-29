@@ -24,6 +24,17 @@ public sealed class TestPageServerFixture : IAsyncLifetime
 
     private int _blockedHits;
 
+    /// <summary>The cookie <c>POST /login</c> sets.</summary>
+    public const string LoginCookie = "LOGIN-COOKIE-6c2d-do-not-leak";
+
+    private readonly List<(string User, string Password)> _logins = [];
+
+    /// <summary>What <c>POST /login</c> received.</summary>
+    public IReadOnlyList<(string User, string Password)> Logins
+    {
+        get { lock (_logins) return [.. _logins]; }
+    }
+
     public IBrowserSessionFactory Factory { get; private set; } = null!;
 
     /// <summary>Requests that reached <c>/blocked</c>; the live-view test's allowlist must keep this at zero.</summary>
@@ -108,6 +119,33 @@ public sealed class TestPageServerFixture : IAsyncLifetime
               <script>let n=0;setInterval(()=>{document.getElementById('tick').textContent=String(++n)},40);</script>
             </body></html>
             """, "text/html"));
+
+        // Step 13: a login form for the real-host secret-leak sweep. The POST
+        // records what was typed (so the test knows the credential really
+        // went in) and sets a session cookie, which must then never leave
+        // Foragent unencrypted.
+        _app.MapGet("/login", () => Results.Content(
+            """
+            <!doctype html><html><head><title>Sign in</title></head><body>
+              <form method="POST" action="/login">
+                <label for="user">Username</label><input id="user" name="user" autocomplete="username">
+                <label for="pw">Password</label><input id="pw" name="pw" type="password" autocomplete="current-password">
+                <button>Log in</button>
+              </form>
+            </body></html>
+            """, "text/html"));
+
+        _app.MapPost("/login", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            lock (_logins)
+                _logins.Add((form["user"].ToString(), form["pw"].ToString()));
+            ctx.Response.Cookies.Append("site-session", LoginCookie);
+            return Results.Redirect("/welcome");
+        });
+
+        _app.MapGet("/welcome", () => Results.Content(
+            "<html><head><title>Welcome</title></head><body><h1>Signed in</h1></body></html>", "text/html"));
 
         _app.MapGet("/blocked", () =>
         {

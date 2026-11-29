@@ -18,9 +18,10 @@ MCP callers (RockBot, Claude Code, the MCP aggregator, …)
       ┌──────┴────────┐
       ▼               ▼
 ┌──────────────┐  ┌──────────────────┐
-│  Foragent.   │  │  Foragent.       │  ICredentialBroker (resolve by id),
-│  Capabilities│  │  Credentials     │  ICredentialCatalog (ids only)
-└──────┬───────┘  └──────────────────┘
+│  Foragent.   │  │  Foragent.       │  ICredentialBroker (resolve by tenant + id),
+│  Capabilities│  │  Credentials     │  ICredentialCatalog (a tenant's ids only);
+└──────┬───────┘  │  (+ .Kubernetes) │  Secrets broker + session store
+                  └──────────────────┘
        │
        ▼
 ┌──────────────┐
@@ -39,6 +40,10 @@ MCP callers (RockBot, Claude Code, the MCP aggregator, …)
   or a caller-facing error.
 - **Foragent.Browser** wraps Playwright. Capabilities never touch
   Playwright types directly.
+- **Foragent.Credentials** resolves credential ids inside the process,
+  scoped to the caller's tenant (spec §7.5), and holds saved browser
+  sessions. **Foragent.Credentials.Kubernetes** adds the Kubernetes-Secrets
+  broker and session store for deployments (`deploy/k8s/`).
 - **Foragent.Credentials** resolves credential ids inside the process.
 
 ## Request flow (`browser_task`)

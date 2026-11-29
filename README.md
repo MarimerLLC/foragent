@@ -87,6 +87,10 @@ Target framework is **.NET 10**. Foragent requires an LLM — configure
 key for callers (`ApiKeys:{key}:CallerId`). `dotnet run --project
 src/Foragent.Agent` serves MCP at `http://localhost:5203/mcp`.
 
+To run it in Kubernetes, see [deploy/k8s](deploy/k8s/README.md): sample
+manifests with credentials from Kubernetes Secrets, per-tenant credential
+namespaces, least-privilege RBAC and a NetworkPolicy.
+
 ## Documentation
 
 - [Specification](docs/foragent-specification.md) — the governing
@@ -95,6 +99,7 @@ src/Foragent.Agent` serves MCP at `http://localhost:5203/mcp`.
 - [Capabilities](docs/capabilities.md) — the MCP tools and resources
 - [Credentials](docs/credentials.md) — how credentials are modeled and
   resolved
+- [Kubernetes deployment](deploy/k8s/README.md) — sample manifests
 
 ## Contributing
 

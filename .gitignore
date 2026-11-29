@@ -426,3 +426,7 @@ test-results/
 
 # Claude Code working plans
 .claude/plans/
+
+# Filled-in copies of the deploy/k8s secret templates (never commit these)
+deploy/k8s/*.secret.yaml
+deploy/k8s/credential*.yaml

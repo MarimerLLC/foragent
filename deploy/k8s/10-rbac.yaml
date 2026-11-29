@@ -1,0 +1,60 @@
+# Foragent's service account and the only two things it may do with the
+# Kubernetes API (spec §6.3):
+#   - read credential Secrets in foragent-credentials (get, list; never write);
+#   - read, write and delete saved-session Secrets in foragent-sessions, by name.
+# Note that `list` on Secrets returns their data, which is why credentials and
+# sessions each get a namespace of their own and nothing else is stored there.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: foragent
+  namespace: foragent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: foragent-credential-reader
+  namespace: foragent-credentials
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: foragent-credential-reader
+  namespace: foragent-credentials
+subjects:
+  - kind: ServiceAccount
+    name: foragent
+    namespace: foragent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: foragent-credential-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: foragent-session-writer
+  namespace: foragent-sessions
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    # No list: the store reads each session by name.
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: foragent-session-writer
+  namespace: foragent-sessions
+subjects:
+  - kind: ServiceAccount
+    name: foragent
+    namespace: foragent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: foragent-session-writer

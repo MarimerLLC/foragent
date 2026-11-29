@@ -31,6 +31,7 @@ public sealed class ForagentHostSmokeTests : IDisposable
         [$"ApiKeys__{ApiKey}__CallerId"] = "smoke",
         ["Credentials__smoke-site__Kind"] = "username-password",
         ["Credentials__smoke-site__Values__password"] = Secret,
+        ["Credentials__smoke-site__Tenants"] = "smoke",
     };
 
     private readonly string _dataDir = Path.Combine(Path.GetTempPath(), "foragent-smoke-" + Guid.NewGuid().ToString("N"));
@@ -43,6 +44,7 @@ public sealed class ForagentHostSmokeTests : IDisposable
         System.Environment.SetEnvironmentVariable("ForagentMemory__SkillsPath", Path.Combine(_dataDir, "skills"));
         System.Environment.SetEnvironmentVariable("ForagentMemory__MemoryPath", Path.Combine(_dataDir, "memory"));
         System.Environment.SetEnvironmentVariable("ForagentMemory__ToolCallLogPath", Path.Combine(_dataDir, "tool-call-log"));
+        System.Environment.SetEnvironmentVariable("ForagentMemory__AgentDataPath", Path.Combine(_dataDir, "agent"));
     }
 
     [Fact]
@@ -127,6 +129,7 @@ public sealed class ForagentHostSmokeTests : IDisposable
         System.Environment.SetEnvironmentVariable("ForagentMemory__SkillsPath", null);
         System.Environment.SetEnvironmentVariable("ForagentMemory__MemoryPath", null);
         System.Environment.SetEnvironmentVariable("ForagentMemory__ToolCallLogPath", null);
+        System.Environment.SetEnvironmentVariable("ForagentMemory__AgentDataPath", null);
         try
         {
             if (Directory.Exists(_dataDir))

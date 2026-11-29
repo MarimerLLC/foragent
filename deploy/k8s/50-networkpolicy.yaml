@@ -1,0 +1,69 @@
+# Network limits for the Foragent pod (spec §7.2): everything not listed is
+# denied, both ways. NetworkPolicy works on IPs and ports, not host names, so
+# it can't express "only bsky.app". Per-site egress needs an FQDN-aware CNI
+# policy (Cilium, Calico Enterprise); without one, the per-task allowedHosts
+# list (spec §7.1) stays the real boundary and this policy keeps the pod off
+# private networks and cloud metadata endpoints.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: foragent
+  namespace: foragent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: foragent
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # MCP callers. Add a rule per calling namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: rockbot
+      ports:
+        - port: 8080
+    # The Tailscale operator's proxy for the takeover view
+    # (60-takeover-ingress.yaml). Its proxies run in the operator namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: 8080
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    # The Kubernetes API server, for the credential broker and session store.
+    # Its address is cluster-specific and usually not a pod, so it needs an
+    # ipBlock: find it with
+    #   kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes
+    # and replace the placeholder (and the port, 6443 or 443).
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32 # REPLACE with the API server's address
+      ports:
+        - port: 6443
+    # The public web and the LLM endpoint, but no private, link-local
+    # (cloud metadata) or CGNAT (tailnet) ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+      ports:
+        - port: 80
+        - port: 443

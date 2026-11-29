@@ -111,7 +111,7 @@ public sealed class BrowserTaskCapability(
         {
             try
             {
-                credential = await credentialBroker.ResolveAsync(input.CredentialId, ct);
+                credential = await credentialBroker.ResolveAsync(caller.TenantId, input.CredentialId, ct);
             }
             catch (CredentialNotFoundException ex)
             {

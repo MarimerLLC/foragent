@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Foragent.Agent.Auth;
 using Foragent.Credentials;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -30,9 +31,13 @@ internal sealed class ForagentResources(ICredentialCatalog credentials, ISkillSt
     [Description(
         "The credential ids Foragent can use, with their kind (e.g. username-password). Ids and kinds only — " +
         "never values. Pass an id as credentialId; if the site you need has no credential, ask the user to add one.")]
-    public async Task<string> ListCredentialsAsync(CancellationToken cancellationToken)
+    public async Task<string> ListCredentialsAsync(
+        RequestContext<ReadResourceRequestParams> request, CancellationToken cancellationToken)
     {
-        var list = await credentials.ListAsync(cancellationToken);
+        // Only the caller's own namespace (spec §7.5): the tenant comes from
+        // the authenticated key, never from the request.
+        var caller = ClaimsCallerContext.From(request.User);
+        var list = await credentials.ListAsync(caller.TenantId, cancellationToken);
         return JsonSerializer.Serialize(
             new CredentialCatalogDocument([.. list.Select(c => new CredentialCatalogEntry(c.Id, c.Kind))]),
             ForagentTools.ToolJsonOptions);

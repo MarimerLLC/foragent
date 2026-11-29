@@ -23,6 +23,7 @@
     <ProjectReference Include="..\Foragent.Browser\Foragent.Browser.csproj" />
     <ProjectReference Include="..\Foragent.Capabilities\Foragent.Capabilities.csproj" />
     <ProjectReference Include="..\Foragent.Credentials\Foragent.Credentials.csproj" />
+    <ProjectReference Include="..\Foragent.Credentials.Kubernetes\Foragent.Credentials.Kubernetes.csproj" />
   </ItemGroup>
   <ItemGroup>
     <!-- Dream directives (step 7.5). DreamService resolves directive paths

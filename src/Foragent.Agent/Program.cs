@@ -99,31 +99,38 @@ var agentName = builder.Configuration["Foragent:AgentName"] ?? "Foragent";
 // Skill + long-term memory paths. File-backed stores from RockBot.Host; both
 // directories are created on first write. docker-compose mounts a named volume
 // at these paths so learned site knowledge survives container restarts.
+// RockBot resolves a relative store path against AgentProfileOptions.BasePath
+// (itself relative to the binary directory), so every path here is made
+// absolute against the working directory first.
 var memorySection = builder.Configuration.GetSection("ForagentMemory");
-var skillsPath = memorySection["SkillsPath"] ?? "data/skills";
-var memoryPath = memorySection["MemoryPath"] ?? "data/memory";
+var skillsPath = Path.GetFullPath(memorySection["SkillsPath"] ?? "data/skills");
+var memoryPath = Path.GetFullPath(memorySection["MemoryPath"] ?? "data/memory");
 
-// The framework's tool-call log otherwise resolves under the directives
-// folder in the binary directory, which isn't writable in the container.
-// It only records RockBot agent-loop sessions, which Foragent doesn't run,
-// but the directory is created when the log is first resolved.
+// The framework's tool-call log. It only records RockBot agent-loop
+// sessions, which Foragent doesn't run, but the directory is created when
+// the log is first resolved.
 var toolCallLogPath = Path.GetFullPath(memorySection["ToolCallLogPath"] ?? "data/tool-call-log");
 builder.Services.Configure<ToolCallLogOptions>(opts => opts.BasePath = toolCallLogPath);
+
+// Everything else RockBot writes (working-memory snapshots, skill usage,
+// and whatever later framework versions add) lands under
+// AgentProfileOptions.BasePath. Point it at a writable data directory, not
+// the binary's: a read-only root filesystem (deploy/k8s) refuses those
+// writes at startup. Foragent loads no profile files from it.
+var agentDataPath = Path.GetFullPath(memorySection["AgentDataPath"] ?? "data/agent");
+builder.Services.Configure<AgentProfileOptions>(opts => opts.BasePath = agentDataPath);
 
 // Dream loop (step 7.5). Opt-in via ForagentDreams:Enabled — default off so
 // local `dotnet run` smoke tests don't trigger scheduled LLM calls. The
 // docker-compose harness sets this to true. CronSchedule defaults to 03:00
 // UTC daily; framework default is every 12 hours, too frequent for a browser
-// worker. Directive files ship alongside the binary under ./directives/ —
-// DreamService resolves each directive path relative to
-// AgentProfileOptions.BasePath (relative paths combine against
-// AppContext.BaseDirectory).
+// worker. Directive files ship alongside the binary under ./directives/;
+// DreamService takes an absolute directive path as is (a relative one would
+// resolve against the agent data directory above).
 var dreamsSection = builder.Configuration.GetSection("ForagentDreams");
 var dreamsEnabled = dreamsSection.GetValue<bool?>("Enabled") ?? false;
-var directivesPath = dreamsSection["DirectivesPath"] ?? "directives";
+var directivesPath = Path.Combine(AppContext.BaseDirectory, dreamsSection["DirectivesPath"] ?? "directives");
 var dreamsCron = dreamsSection["CronSchedule"] ?? "0 3 * * *";
-
-builder.Services.Configure<AgentProfileOptions>(opts => opts.BasePath = directivesPath);
 
 builder.Services.AddRockBotHost(agent =>
 {
@@ -148,6 +155,13 @@ builder.Services.AddRockBotHost(agent =>
         {
             opts.Enabled = true;
             opts.CronSchedule = dreamsCron;
+
+            // Foragent's own directives (src/Foragent.Agent/directives).
+            opts.DirectivePath = Path.Combine(directivesPath, "dream.md");
+            opts.SkillOptimizeDirectivePath = Path.Combine(directivesPath, "skill-optimize.md");
+            opts.SkillGapDirectivePath = Path.Combine(directivesPath, "skill-gap.md");
+            opts.SequenceSkillDirectivePath = Path.Combine(directivesPath, "sequence-skill.md");
+            opts.MemoryMiningDirectivePath = Path.Combine(directivesPath, "memory-mining.md");
 
             // Task-shaped dream subtypes (see directives/dream.md).
             opts.SkillGapEnabled = true;
@@ -180,16 +194,21 @@ builder.Services.AddRockBotHost(agent =>
 
 builder.Services.AddForagentBrowser();
 
-// ── Credentials ─────────────────────────────────────────────────────────────
-// In-memory broker bound to the "Credentials" config section (populated via
-// user-secrets in dev). Production deployments swap in the k8s-secrets
-// broker (spec §6.3, step 13).
-builder.Services.AddForagentCredentials(builder.Configuration);
+// ── Credentials (spec §6.3). ForagentCredentials:Broker picks the broker:
+//    InMemory (default; the "Credentials" section, populated via user-secrets
+//    in dev) or Kubernetes (Secrets in ForagentCredentials:Kubernetes:Namespace,
+//    for deployments). Either way a credential resolves only for the tenants
+//    it is bound to (spec §7.5). ──────────────────────────────────────────
+var credentialBroker = ForagentCredentialBrokerSelection.BrokerKind(builder.Configuration["ForagentCredentials:Broker"]);
+builder.Services.AddForagentCredentialBroker(builder.Configuration);
 
-// ── Saved sessions (spec §6.5). With ForagentSessions:Path (appsettings sets
-//    data/sessions) a signed-in browser session is kept per tenant and
-//    credential id in Data Protection-encrypted files that survive a
-//    restart; the key ring sits at ForagentSessions:KeysPath. ─────────────
+// ── Saved sessions (spec §6.5). ForagentSessions:Store picks the store: File
+//    (the default with ForagentSessions:Path, which appsettings sets to
+//    data/sessions: Data Protection-encrypted files, key ring at
+//    ForagentSessions:KeysPath), Memory, or Kubernetes (Secrets in
+//    ForagentSessions:Kubernetes:Namespace). ────────────────────────────
+var sessionStore = ForagentSessionsServiceCollectionExtensions.SessionStoreKind(
+    builder.Configuration["ForagentSessions:Store"], builder.Configuration["ForagentSessions:Path"]);
 builder.Services.AddForagentSessions(builder.Configuration);
 
 // ── MCP server (streamable HTTP + Tasks), behind API-key auth ──────────────
@@ -211,6 +230,8 @@ app.Logger.LogInformation(
     "Foragent starting — MCP at {Path} on {Urls}",
     ForagentMcpServiceCollectionExtensions.McpPath,
     string.Join(", ", app.Urls.DefaultIfEmpty("(default)")));
+app.Logger.LogInformation(
+    "Credentials from the {Broker} broker; saved sessions in the {Store} store", credentialBroker, sessionStore);
 
 if (embeddingsConfigured)
 {

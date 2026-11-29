@@ -39,7 +39,7 @@ public sealed class LearnFormSchemaCapability(
         {
             try
             {
-                _ = await credentialBroker.ResolveAsync(input.CredentialId, ct);
+                _ = await credentialBroker.ResolveAsync(caller.TenantId, input.CredentialId, ct);
             }
             catch (CredentialNotFoundException ex)
             {

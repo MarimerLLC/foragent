@@ -133,6 +133,10 @@ in. Captured here so they aren't rediscovered:
    caller's tenant id. Either `ResolveAsync(TenantId, string id)` or
    per-tenant broker scoping. Blocked on the spec-level tenant-identity
    decision (spec §12 open question 5).
+   **Solved in step 13:** `ResolveAsync(tenantId, credentialId)` and
+   `ListAsync(tenantId)`. The tenant comes from the authenticated MCP
+   caller, and a credential belongs to the tenants its operator binding
+   lists (MarimerLLC/foragent#20).
 
 ### Deferred (tracked so we don't lose them)
 
@@ -1112,10 +1116,91 @@ MCP C# SDK (2.4), Playwright's CDP access, and RockBot as a caller.
   tenant's credential. It now needs the operator's `Hosts` (not `*`) and
   `Tenants` bindings and never uses the caller's list. When per-tenant
   credential namespaces land, `ICredentialBroker.ResolveAsync` should take
-  the tenant, and the catalog should list only that tenant's ids
+  the tenant, and the catalog should list only that tenant's ids (done in step 13)
   (MarimerLLC/foragent#20).
 - **Found while testing:** the page's mousedown handler focused the
   canvas before reading the pointer position. The canvas is taller than a
   laptop viewport, so the focus scrolled it, and the click landed about
   90 px off. It now reads the position first and focuses with
   `preventScroll`.
+
+## Step 13 — Production readiness
+
+Foragent can now hold real credentials. A Kubernetes-Secrets broker and a
+Secret-backed session store (`Foragent.Credentials.Kubernetes`), per-tenant
+credential namespaces (MarimerLLC/foragent#20), sample manifests under
+`deploy/k8s/` with NetworkPolicy, and a secret-leak test sweep. No RockBot
+framework change was needed; one framework default had to be worked around.
+
+### Framework observations
+
+- **RockBot writes its state under the profile directory, which defaults
+  into the binary folder.** Every relative store path (working-memory
+  snapshots, skill usage, conversation logs, feedback, telemetry, and the
+  skill and memory stores themselves) resolves against
+  `AgentProfileOptions.BasePath`, which in turn resolves against
+  `AppContext.BaseDirectory`. Foragent had pointed that base at its shipped
+  `directives/` folder, so a container with a read-only root filesystem
+  failed at startup (`Read-only file system: '/app/directives/working-memory'`,
+  then `.../skill-usage`), and relative skill and memory paths had been
+  landing under `bin/directives/data/...` in local runs. Foragent now sets
+  `AgentProfileOptions.BasePath` to a writable data directory
+  (`ForagentMemory:AgentDataPath`, default `data/agent`), passes absolute
+  paths for its five dream directives (`DreamService` takes a rooted path
+  as is), and makes every store path absolute against the working
+  directory. Suggestion: a framework-level split between the read-only
+  profile/directive location and a writable state root (one option, e.g.
+  `AgentDataOptions.BasePath`), so a hardened container needs one setting
+  and future stores land in the right place by default.
+
+### Design notes
+
+- **Tenancy is the operator binding, not a config shape.** The step-12
+  `Credentials:{id}:Tenants` binding (now also the `foragent.dev/tenants`
+  annotation) became the namespace rule: brokers resolve and list a
+  credential only for its tenants, an out-of-namespace id answers like an
+  unknown one, an empty list means no one, and `*` is not a wildcard. Ids
+  stay global and env-var ids stay single-segment. `CanBeTypedFor` still
+  checks the tenant as defense in depth.
+- **The Kubernetes broker lists, then caches.** One `list` with the
+  `foragent.dev/credential=true` selector per `RefreshInterval` (30 s), so a
+  rotated Secret needs no restart and a resolve needs no API call; a failed
+  refresh keeps the previous list. A watch would be fresher but adds
+  reconnect logic for little gain at this scale.
+- **Kubernetes client exceptions carry the request.** `HttpOperationException`
+  holds the request, whose body for a create or replace is the Secret with
+  its data. The secret source rethrows its own exception naming only the
+  namespace, the Secret and the HTTP status, never with the client's
+  exception as the inner one, because capabilities log exceptions.
+- **Sessions get their own namespace.** RBAC can't scope Secret writes by
+  label, and `list` returns data, so least privilege needs three namespaces
+  (pod, read-only credentials, read-write sessions; spec Appendix A #27).
+
+### Tests
+
+- The secret-leak sweep in `Foragent.Agent.Tests/Mcp/SecretLeakSweepTests`
+  runs `browser_task` (task mode and a plain MRTR call: `fill_credential`,
+  a planner-typed password, a confirmation and a post), `execute_form_batch`
+  with a password field, `learn_form_schema` with a saved session, and the
+  credential catalog for two tenants. Every log record at every level
+  (with structured state, scopes and exceptions), every activity from every
+  `ActivitySource` (tags, events, links, baggage, status) and every MCP body
+  is searched for four canaries: the credential value, the typed password,
+  the form's password value and the session cookie. The form value is
+  allowed only in the caller's own request.
+- `Foragent.Browser.Tests/SecretLeakHostTests` does the same through the
+  real `Program` with real Chromium and a fake OpenAI-compatible endpoint
+  that signs in with `fill_credential`. It also reads back every file
+  Foragent wrote and everything sent to the model provider. It is the only
+  test that covers RockBot's function-invoking client and the log filter in
+  `Program.cs`: with the filter removed, it fails on the planner's typed
+  text in the logs.
+- Both sweeps were checked against injected leaks (a value logged at Trace,
+  a value set as an activity tag). The first run missed the Trace one: the
+  test bin carries the Agent's `appsettings.json` (`Default=Information`),
+  which overrides a plain minimum level, so the harness now adds a
+  provider-specific Trace rule.
+- Broker and store tests run against a fake secret source (tenant scoping,
+  annotation parsing, duplicates, caching, failed refresh, conflicts,
+  oversize state, copied Secrets) and one fake API server (paths, label
+  selector, base64 wire shape, no data in exceptions).

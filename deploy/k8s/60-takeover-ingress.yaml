@@ -1,0 +1,32 @@
+# The takeover live view (spec §5.7), on the tailnet only, at
+# https://foragent.<tailnet>.ts.net/takeover/... — set Takeover__PublicBaseUrl
+# in 30-deployment.yaml to match. Only /takeover is exposed: /mcp stays
+# in-cluster. The view needs WebSocket upgrades, which Tailscale serve passes
+# through. Another ingress works too, as long as it is HTTPS (the link and the
+# claim cookie are capabilities; with an https PublicBaseUrl the cookie is
+# Secure) and passes WebSockets. Keep it off the public
+# internet (tailscale.com/funnel: "false"): the link is a capability, but a
+# narrower audience is still better.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: foragent-takeover
+  namespace: foragent
+  annotations:
+    tailscale.com/hostname: foragent
+    tailscale.com/funnel: "false"
+spec:
+  ingressClassName: tailscale
+  rules:
+    - http:
+        paths:
+          - path: /takeover
+            pathType: Prefix
+            backend:
+              service:
+                name: foragent
+                port:
+                  number: 8080
+  tls:
+    - hosts:
+        - foragent

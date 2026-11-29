@@ -1,0 +1,20 @@
+# Three namespaces, so each permission Foragent holds is as narrow as
+# Kubernetes RBAC allows (RBAC can't scope Secret access by label):
+#   foragent              — the pod, its config Secret and data volume.
+#   foragent-credentials  — credential Secrets. Foragent can only read them.
+#   foragent-sessions     — saved browser sessions. Foragent writes these, and
+#                           nothing else lives here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: foragent
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: foragent-credentials
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: foragent-sessions

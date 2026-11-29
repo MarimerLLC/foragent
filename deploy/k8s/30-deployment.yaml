@@ -1,0 +1,119 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: foragent
+  namespace: foragent
+  labels:
+    app.kubernetes.io/name: foragent
+spec:
+  # One replica, replaced rather than rolled: MCP tasks, parked runs and held
+  # browser contexts live in this pod's memory (spec §3.5), and the data
+  # volume is ReadWriteOnce. A restart loses in-flight tasks.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: foragent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: foragent
+    spec:
+      serviceAccountName: foragent
+      # The token is how the brokers reach the Kubernetes API.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        # The image's foragent user (Dockerfile).
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: foragent
+          image: rockylhotka/foragent:0.3.0-alpha.13
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ASPNETCORE_URLS
+              value: http://+:8080
+            # Credentials from Secrets in foragent-credentials (spec §6.3);
+            # see credential.yaml.example for the format.
+            - name: ForagentCredentials__Broker
+              value: Kubernetes
+            - name: ForagentCredentials__Kubernetes__Namespace
+              value: foragent-credentials
+            # Saved browser sessions as Secrets in foragent-sessions (spec §6.5).
+            - name: ForagentSessions__Store
+              value: Kubernetes
+            - name: ForagentSessions__Kubernetes__Namespace
+              value: foragent-sessions
+            - name: ForagentMemory__SkillsPath
+              value: /data/foragent/skills
+            - name: ForagentMemory__MemoryPath
+              value: /data/foragent/memory
+            - name: ForagentMemory__ToolCallLogPath
+              value: /data/foragent/tool-call-log
+            - name: ForagentMemory__AgentDataPath
+              value: /data/foragent/agent
+            - name: ForagentDreams__Enabled
+              value: "true"
+            # The takeover live view's public address (spec §5.7): what the
+            # human's own browser opens. 60-takeover-ingress.yaml serves it on
+            # the tailnet. Unset means takeover is unavailable.
+            - name: Takeover__PublicBaseUrl
+              value: https://foragent.<tailnet>.ts.net
+          envFrom:
+            # LLM settings and API keys; see config.secret.yaml.example.
+            - secretRef:
+                name: foragent-config
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            # One Chromium, with up to ForagentHold:MaxHeldContexts (4)
+            # contexts held for a human at once (spec §3.6).
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              memory: 3Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data/foragent
+            # Chromium needs a large /dev/shm (the default 64 MiB crashes tabs).
+            - name: dshm
+              mountPath: /dev/shm
+            # Writable scratch for .NET and Chromium on a read-only root.
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/foragent
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: foragent-data
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir: {}
+        - name: home
+          emptyDir: {}

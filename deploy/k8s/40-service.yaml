@@ -1,0 +1,16 @@
+# In-cluster address for MCP callers:
+#   http://foragent.foragent.svc.cluster.local:8080/mcp
+apiVersion: v1
+kind: Service
+metadata:
+  name: foragent
+  namespace: foragent
+  labels:
+    app.kubernetes.io/name: foragent
+spec:
+  selector:
+    app.kubernetes.io/name: foragent
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

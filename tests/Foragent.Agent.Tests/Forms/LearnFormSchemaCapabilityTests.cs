@@ -141,7 +141,7 @@ public class LearnFormSchemaCapabilityTests
 
     private sealed class ThrowingCredentialBroker : ICredentialBroker
     {
-        public Task<CredentialReference> ResolveAsync(string credentialId, CancellationToken cancellationToken = default) =>
+        public Task<CredentialReference> ResolveAsync(string tenantId, string credentialId, CancellationToken cancellationToken = default) =>
             throw new CredentialNotFoundException(credentialId);
     }
 }

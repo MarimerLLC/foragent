@@ -453,7 +453,7 @@ public class TakeoverEndToEndTests
     }
 
     [Fact]
-    public async Task FillCredential_ForACredentialBoundToAnotherTenant_IsNotOffered()
+    public async Task ACredentialBoundToAnotherTenant_ReadsAsNotConfigured()
     {
         var model = new ScriptedChatClient(
             ScriptedChatClient.ToolCall("fill_credential", new { @ref = "e2", field = "password" }),
@@ -461,15 +461,24 @@ public class TakeoverEndToEndTests
             ScriptedChatClient.Text("stopping"));
         await using var server = await StartAsync(model);
         server.Browser.AgentPage.Descriptions["e2"] = FakeBrowserAgentPage.TextBox("Password", type: "password", path: "#pw");
-        // Another tenant's key, asking for the canary credential by id.
+        // Another tenant's key, asking for the canary credential by id: outside
+        // its namespace (spec §7.5), so the same answer as an unknown id, and
+        // no browsing at all.
         var client = await server.ConnectAsync(ForagentServerHarness.OtherApiKey);
 
         var result = await client.CallToolAsync(ForagentTools.BrowserTaskName, Args(ForagentServerHarness.CanaryCredentialId))
             .AsTask().WaitAsync(Timeout);
+        var unknown = await client.CallToolAsync(ForagentTools.BrowserTaskName, Args("no-such-credential"))
+            .AsTask().WaitAsync(Timeout);
 
-        Structured(result);
-        Assert.DoesNotContain(server.Browser.AgentPage.Actions, a => a.StartsWith("type:"));
-        Assert.DoesNotContain("fill_credential", model.FirstOptions!.Tools!.Select(t => t.Name));
+        Assert.True(result.IsError);
+        var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
+        Assert.Equal($"Credential '{ForagentServerHarness.CanaryCredentialId}' is not configured.", text);
+        Assert.Equal(
+            Assert.IsType<TextContentBlock>(Assert.Single(unknown.Content)).Text.Replace("no-such-credential", ForagentServerHarness.CanaryCredentialId),
+            text);
+        Assert.Empty(server.Browser.AgentPage.Actions);
+        Assert.Null(model.FirstOptions);
     }
     private static async Task<(WebSocketMessageType Type, string Text)> ReceiveAsync(WebSocket socket)
     {

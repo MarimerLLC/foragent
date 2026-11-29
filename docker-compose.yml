@@ -53,10 +53,11 @@ services:
     # rockbot-init pattern. Subsequent boots skip the mkdir+chown if already set.
     image: busybox:latest
     user: root
-    # Saved sessions and their key ring are not created here: Foragent makes
-    # them owner-only (0700) itself, and this init must never widen them, so
-    # the chmod is not recursive over /data/foragent.
-    command: ["sh", "-c", "mkdir -p /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log && chmod 777 /data/foragent && chmod -R 777 /data/foragent/skills /data/foragent/memory /data/foragent/tool-call-log"]
+    # Hand the volume to the image's foragent user (uid/gid 10001, pinned in
+    # the Dockerfile). chown, not chmod: saved sessions and their key ring
+    # are owner-only (0700) and must stay that way. Recursive, so a volume
+    # an older image (another uid) wrote to keeps working.
+    command: ["sh", "-c", "chown -R 10001:10001 /data/foragent"]
     volumes:
       - foragent-data:/data/foragent
 
@@ -91,11 +92,13 @@ services:
       ForagentMemory__SkillsPath: /data/foragent/skills
       ForagentMemory__MemoryPath: /data/foragent/memory
       ForagentMemory__ToolCallLogPath: /data/foragent/tool-call-log
+      # Other framework state (working-memory snapshots, skill usage).
+      ForagentMemory__AgentDataPath: /data/foragent/agent
       # Saved browser sessions (spec §6.5): one encrypted file per tenant and
       # credential id, so a signed-in session survives a restart. The Data
       # Protection key ring sits on the same volume and is not encrypted at
-      # rest, so the files are only as safe as the volume (step 13 moves
-      # sessions to Kubernetes Secrets).
+      # rest, so the files are only as safe as the volume. In Kubernetes,
+      # deploy/k8s keeps sessions in Secrets instead.
       ForagentSessions__Path: /data/foragent/sessions
       ForagentSessions__KeysPath: /data/foragent/keys
       # Browser takeover (spec §5.7 item 2): links to the live view are

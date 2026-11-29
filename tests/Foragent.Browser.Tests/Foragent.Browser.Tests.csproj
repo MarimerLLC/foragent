@@ -15,6 +15,11 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <!-- Shared with Foragent.Agent.Tests: log and trace capture for the secret-leak sweep. -->
+    <Compile Include="..\Foragent.Agent.Tests\CapturingLoggerProvider.cs" Link="Shared\CapturingLoggerProvider.cs" />
+    <Compile Include="..\Foragent.Agent.Tests\ActivityCapture.cs" Link="Shared\ActivityCapture.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Foragent.Agent\Foragent.Agent.csproj" />
     <ProjectReference Include="..\..\src\Foragent.Browser\Foragent.Browser.csproj" />
     <ProjectReference Include="..\..\src\Foragent.Capabilities\Foragent.Capabilities.csproj" />
