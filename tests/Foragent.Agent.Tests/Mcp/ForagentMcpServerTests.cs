@@ -104,7 +104,9 @@ public class ForagentMcpServerTests
             ScriptedChatClient.ToolCall("done", new { summary = "found it", result = "Example Domain" }),
             ScriptedChatClient.Text("stopping"));
         await using var server = await ForagentServerHarness.StartAsync(model);
-        var client = await server.ConnectAsync();
+        var recorder = new RecordingHandler();
+        var client = await server.ConnectAsync(recorder: recorder);
+        // Passing a sink makes the client send a progress token.
         var progress = new RecordingProgress();
 
         var result = await client.CallToolAsync(
@@ -127,7 +129,18 @@ public class ForagentMcpServerTests
         var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
         Assert.Equal("done", JsonDocument.Parse(text).RootElement.GetProperty("status").GetString());
 
-        await progress.WaitForAsync(v => v.Message == "Step 1: snapshot example.com");
+        // Progress is on the wire, ahead of the result (Foragent awaits each
+        // notification on a plain call). Asserted on the response stream, not
+        // through the sink: the client SDK can still drop a notification that
+        // arrives just before the result on a loaded machine (seen on 2-CPU
+        // Linux runners, on main too), which isn't Foragent's to fix.
+        var stream = Assert.Single(recorder.Responses, r => r.Contains("\"result\"", StringComparison.Ordinal)
+            && r.Contains("Step 1: snapshot example.com", StringComparison.Ordinal));
+        Assert.Contains("notifications/progress", stream);
+        Assert.True(
+            stream.IndexOf("Step 1: snapshot example.com", StringComparison.Ordinal)
+                < stream.IndexOf("\"result\"", StringComparison.Ordinal),
+            "the progress notification should precede the result");
     }
 
     [Fact]
