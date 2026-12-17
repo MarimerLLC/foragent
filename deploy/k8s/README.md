@@ -159,3 +159,24 @@ foragent (impl=Foragent v…) with 3 tools`.
 
 RockBot's namespace must be allowed in `50-networkpolicy.yaml` (`rockbot` is
 the default).
+
+## Registering with mini-rockbot
+
+mini-rockbot (MarimerLLC/mini-rockbot) calls Foragent from its bridge pod in
+the `minirockbot` namespace, which `50-networkpolicy.yaml` allows. Give it a
+key of its own in `config.secret.yaml` (`ApiKeys__<key>__CallerId:
+MiniRockBot`), restart Foragent, and add the server to the bridge's
+`bridge.json`:
+
+```json
+"foragent": {
+  "Url": "http://foragent.foragent.svc.cluster.local:8080/mcp",
+  "Headers": { "X-Api-Key": "<the key>" },
+  "Tasks": true,
+  "Elicitation": "ask-user",
+  "TimeoutSeconds": 900
+}
+```
+
+`MiniRockBot` is its own tenant: add it to a credential's
+`foragent.dev/tenants` (for example `RockBot,MiniRockBot`) to let mini use it.
