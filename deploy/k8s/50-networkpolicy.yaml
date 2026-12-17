@@ -22,6 +22,16 @@ spec:
               kubernetes.io/metadata.name: rockbot
       ports:
         - port: 8080
+    # mini-rockbot: only its bridge pod, which holds its key and makes its MCP calls.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: minirockbot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: bridge
+      ports:
+        - port: 8080
     # The Tailscale operator's proxy for the takeover view
     # (60-takeover-ingress.yaml). Its proxies run in the operator namespace.
     - from:
